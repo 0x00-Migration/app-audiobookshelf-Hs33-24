@@ -107,6 +107,24 @@ test('a missing observation fails closed and a newer tombstone prevents stale re
   expect(onRequest(request('patch', '/api/me/progress/book', { currentTime: 0 })).data.progressRevision).toBe(8)
 })
 
+test('a progress snapshot read with query parameters supplies the next mutation version', () => {
+  const { onRequest, onResponse, store } = setup()
+  store.commit('user/setUser', viewer)
+  const data = {
+    userId: 'viewer',
+    mediaProgress: [{ ...viewer.mediaProgress[0], progressRevision: 8 }],
+    progressTombstones: []
+  }
+  const response = { config: request('get', '/api/me/progress?source=details'), data }
+  expect(onResponse(response)).toBe(response)
+
+  onResponse({
+    config: request('get', '/api/me/progress/unrelated?source=details'),
+    data: { ...data, mediaProgress: [{ ...data.mediaProgress[0], progressRevision: 9 }] }
+  })
+  expect(onRequest(request('patch', '/api/me/progress/book', { currentTime: 0 })).data.progressRevision).toBe(8)
+})
+
 test('a 401 refresh uses the new Bearer token and keeps the version observed before the mutation', async () => {
   let state
   let store

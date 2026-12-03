@@ -423,7 +423,7 @@
      this.stopPlayInterval()
    }
 
-@@ -261,74 +311,84 @@
+@@ -261,74 +311,85 @@
      }
    }
 
@@ -472,7 +472,8 @@
 +    return this.writeProgress('close', this.getCurrentTime(), timeout)
 +  }
 +
-+  sendProgressSync(currentTime) {
++  async sendProgressSync(currentTime) {
++    if (this.closePending) return false
 +    return this.writeProgress('sync', currentTime, 9000)
 +  }
 +
@@ -564,7 +565,7 @@
    }
 
    stopPlayInterval() {
-@@ -337,11 +397,19 @@
+@@ -337,11 +398,19 @@
    }
 
    playPause() {
@@ -586,7 +587,7 @@
    }
 
    pause() {
-@@ -349,7 +417,9 @@
+@@ -349,7 +418,9 @@
    }
 
    getCurrentTime() {
@@ -597,12 +598,12 @@
    }
 
    getDuration() {
-@@ -382,13 +452,14 @@
+@@ -382,13 +453,14 @@
    }
 
    seek(time, shouldSync = true) {
 -    if (!this.player) return
-+    if (!this.player || !Number.isFinite(time) || time < 0) return
++    if (this.closePending || !this.player || !Number.isFinite(time) || time < 0) return
 +    this.clearPendingSeek()
 +    const timer = setTimeout(() => this.finishSeek(this.player?.getCurrentTime()), 1500)
 +    this.pendingSeek = { target: time, shouldSync, timer }
@@ -620,7 +621,7 @@
  }
 --- a/plugins/axios.js
 +++ b/plugins/axios.js
-@@ -48,18 +48,67 @@
+@@ -48,18 +48,69 @@
      failedQueue = []
    }
 
@@ -688,12 +689,14 @@
 +  $axios.onResponse((response) => {
 +    const { config, data } = response
 +    if (progressMutation(config) && data?.progressSnapshot) store.commit('user/observeProgressSnapshot', data.progressSnapshot)
-+    if (config?.method === 'get' && config.url === '/api/me/progress') store.commit('user/observeProgressSnapshot', data)
++    if (config?.method === 'get' && config.url?.split(/[?#]/, 1)[0] === '/api/me/progress') {
++      store.commit('user/observeProgressSnapshot', data)
++    }
 +    return response
    })
 
    $axios.onError(async (error) => {
-@@ -67,6 +116,9 @@
+@@ -67,6 +118,9 @@
      const safeError = publicRequestError(error)
      if (safeError.__CANCEL__) throw safeError
      const code = safeError.response?.status

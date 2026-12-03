@@ -61,6 +61,33 @@ test('closing while a resumed track is loading saves the confirmed position inst
   }
 })
 
+test('while close is in flight, drag and late playback events cannot send a newer progress write', async () => {
+  const { handler, requests, updates } = playerFixture()
+  const close = Promise.withResolvers()
+  const originalPost = handler.ctx.$axios.$post
+  const seekTimes = []
+  handler.player.seek = (time) => seekTimes.push(time)
+  handler.ctx.$axios.$post = (path, data) => {
+    originalPost(path, data)
+    return close.promise
+  }
+
+  const closing = handler.closePlayer()
+  try {
+    handler.seek(45)
+    expect(seekTimes).toEqual([])
+    expect(updates).toEqual([])
+    expect(await handler.sendProgressSync(46)).toBe(false)
+    expect(requests.map(({ path, data }) => [path, data.seq, data.currentTime])).toEqual([
+      ['/api/session/sample-session/close', 1, 20]
+    ])
+  } finally {
+    close.resolve()
+    await closing
+    handler.resetPlayer()
+  }
+})
+
 test('seeked accepts a decoder landing more than a second away and preserves the later pause', async () => {
   const { handler, requests, updates, setActualTime } = playerFixture()
   try {

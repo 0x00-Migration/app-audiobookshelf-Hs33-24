@@ -19,6 +19,7 @@ let sqlite
 let MigrationManager
 let BackupManager
 
+// Materialize the locked upstream fixture before running the model assertions.
 beforeAll(() => {
   mkdirSync(stagedUpstream)
   cpSync(join(root, 'upstream', 'server'), join(stagedUpstream, 'server'), { recursive: true })
@@ -32,7 +33,7 @@ beforeAll(() => {
   MigrationManager = load('./server/managers/MigrationManager.js')
   BackupManager = load('./server/managers/BackupManager.js')
   load('./server/Logger.js').logLevel = 0
-})
+}, 15_000)
 
 afterEach(async () => {
   await database?.disconnect()

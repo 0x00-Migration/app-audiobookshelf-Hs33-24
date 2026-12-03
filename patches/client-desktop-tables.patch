@@ -1,0 +1,123 @@
+--- a/components/tables/ChaptersTable.vue
++++ b/components/tables/ChaptersTable.vue
+@@ -9,30 +9,34 @@
+         <span class="material-symbols text-4xl">&#xe313;</span>
+       </div>
+     </div>
+-    <transition name="slide">
+-      <table class="text-sm tracksTable" v-show="expanded || keepOpen">
+-        <tr>
+-          <th class="text-left w-16"><span class="px-4">Id</span></th>
+-          <th class="text-left">{{ $strings.LabelTitle }}</th>
+-          <th class="text-center">{{ $strings.LabelStart }}</th>
+-          <th class="text-center">{{ $strings.LabelDuration }}</th>
+-        </tr>
+-        <tr v-for="chapter in chapters" :key="chapter.id">
+-          <td class="text-left">
+-            <p class="px-4">{{ chapter.id }}</p>
+-          </td>
+-          <td dir="auto">
+-            {{ chapter.title }}
+-          </td>
+-          <td class="font-mono text-center hover:underline cursor-pointer" @click.stop="goToTimestamp(chapter.start)">
+-            {{ $secondsToTimestamp(chapter.start) }}
+-          </td>
+-          <td class="font-mono text-center">
+-            {{ $secondsToTimestamp(Math.max(0, chapter.end - chapter.start)) }}
+-          </td>
+-        </tr>
++    <div v-if="expanded || keepOpen" class="w-full">
++      <table class="text-sm tracksTable">
++        <thead>
++          <tr>
++            <th class="text-left w-16"><span class="px-4">Id</span></th>
++            <th class="text-left">{{ $strings.LabelTitle }}</th>
++            <th class="text-center">{{ $strings.LabelStart }}</th>
++            <th class="text-center">{{ $strings.LabelDuration }}</th>
++          </tr>
++        </thead>
++        <tbody>
++          <tr v-for="chapter in chapters" :key="chapter.id">
++            <td class="text-left">
++              <p class="px-4">{{ chapter.id }}</p>
++            </td>
++            <td dir="auto">
++              {{ chapter.title }}
++            </td>
++            <td class="font-mono text-center hover:underline cursor-pointer" @click.stop="goToTimestamp(chapter.start)">
++              {{ $secondsToTimestamp(chapter.start) }}
++            </td>
++            <td class="font-mono text-center">
++              {{ $secondsToTimestamp(Math.max(0, chapter.end - chapter.start)) }}
++            </td>
++          </tr>
++        </tbody>
+       </table>
+-    </transition>
++    </div>
+   </div>
+ </template>
+
+--- a/components/ui/LibraryIcon.vue
++++ b/components/ui/LibraryIcon.vue
+@@ -1,10 +1,30 @@
+ <template>
+   <div :class="`${classList}`" class="flex items-center justify-center">
+-    <span class="abs-icons" :class="`icon-${iconToUse}`"></span>
++    <span class="material-symbols" aria-hidden="true">{{ symbol }}</span>
+   </div>
+ </template>
+
+ <script>
++const materialSymbols = Object.freeze({
++  database: 'storage',
++  audiobookshelf: 'library_books',
++  'books-1': 'auto_stories',
++  'books-2': 'collections_bookmark',
++  'book-1': 'book',
++  'microphone-1': 'mic',
++  'microphone-3': 'mic_none',
++  radio: 'radio',
++  podcast: 'podcasts',
++  rss: 'rss_feed',
++  headphones: 'headphones',
++  music: 'music_note',
++  'file-picture': 'image',
++  rocket: 'rocket_launch',
++  power: 'power_settings_new',
++  star: 'star',
++  heart: 'favorite'
++})
++
+ export default {
+   props: {
+     icon: {
+@@ -32,11 +52,8 @@
+           return `h-5 w-5 min-w-5 ${this.fontSize}`
+       }
+     },
+-    iconToUse() {
+-      return this.icons.includes(this.icon) ? this.icon : 'audiobookshelf'
+-    },
+-    icons() {
+-      return this.$store.state.globals.libraryIcons
++    symbol() {
++      return Object.prototype.hasOwnProperty.call(materialSymbols, this.icon) ? materialSymbols[this.icon] : materialSymbols.audiobookshelf
+     }
+   },
+   methods: {},
+--- a/components/ui/MediaIconPicker.vue
++++ b/components/ui/MediaIconPicker.vue
+@@ -10,9 +10,9 @@
+       <div v-show="showMenu" class="absolute -left-[4.5rem] z-10 -mt-px bg-primary border border-black-200 shadow-lg max-h-56 w-48 rounded-md py-1 overflow-auto focus:outline-hidden sm:text-sm">
+         <div class="flex justify-center items-center flex-wrap">
+           <template v-for="icon in icons">
+-            <div :key="icon" class="p-2">
+-              <span class="abs-icons text-xl text-white/80 hover:text-white/100 cursor-pointer" :class="`icon-${icon}`" @click="select(icon)"></span>
+-            </div>
++            <button :key="icon" type="button" class="p-2 text-white/80 hover:text-white cursor-pointer" :aria-label="icon" @click="select(icon)">
++              <ui-library-icon :icon="icon" font-size="text-xl" />
++            </button>
+           </template>
+         </div>
+       </div>

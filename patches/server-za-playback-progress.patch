@@ -12,25 +12,93 @@
        userDefaultLibraryId: user.getDefaultLibraryId(libraryIds),
        serverSettings: Database.serverSettings.toJSONForBrowser(),
        ereaderDevices: Database.emailSettings.getEReaderDevices(user),
-@@ -487,6 +487,18 @@
-       // Refresh token be alternatively be sent in the header
-       const refreshToken = req.cookies.refresh_token || req.headers['x-refresh-token']
-       const allDevices = req.query.allDevices === '1'
-+      let userId = await this.tokenManager.getSessionUserIdForRefreshToken(refreshToken) || req.user?.id
-+      if (!userId) {
-+        const bearerToken = ExtractJwt.fromAuthHeaderAsBearerToken()(req)
-+        const payload = bearerToken && TokenManager.validateAccessToken(bearerToken)
-+        if (payload) {
-+          const bearerUser = await new Promise((resolve, reject) => {
-+            this.tokenManager.jwtAuthCheck(payload, (error, user) => error ? reject(error) : resolve(user)).catch(reject)
-+          })
-+          userId = bearerUser?.id
+@@ -484,43 +484,53 @@
+      * Use ?allDevices=1 to destroy every session for this user instead of just the current one
+      */
+     router.post('/logout', async (req, res) => {
+-      // Refresh token be alternatively be sent in the header
+-      const refreshToken = req.cookies.refresh_token || req.headers['x-refresh-token']
+-      const allDevices = req.query.allDevices === '1'
+-
+-      // Clear refresh token cookie
+-      res.clearCookie('refresh_token', {
+-        path: '/'
+-      })
+-
+-      if (allDevices) {
+-        await this.tokenManager.invalidateAllSessionsForRefreshToken(refreshToken)
+-      } else if (refreshToken) {
+-        await this.tokenManager.invalidateRefreshToken(refreshToken)
+-      } else {
+-        Logger.info(`[Auth] logout: No refresh token on request`)
+-      }
+-
+-      req.logout((err) => {
+-        if (err) {
+-          res.sendStatus(500)
+-        } else {
+-          const authMethod = req.cookies.auth_method
+-
+-          res.clearCookie('auth_method')
+-
+-          let logoutUrl = null
++      try {
++        // The refresh token may alternatively be sent in a header.
++        const refreshToken = req.cookies.refresh_token || req.headers['x-refresh-token']
++        const allDevices = req.query.allDevices === '1'
++        let userId = await this.tokenManager.getSessionUserIdForRefreshToken(refreshToken) || req.user?.id
++        if (!userId) {
++          const bearerToken = ExtractJwt.fromAuthHeaderAsBearerToken()(req)
++          const payload = bearerToken && TokenManager.validateAccessToken(bearerToken)
++          if (payload) {
++            const bearerUser = await new Promise((resolve, reject) => {
++              this.tokenManager.jwtAuthCheck(payload, (error, user) => error ? reject(error) : resolve(user)).catch(reject)
++            })
++            userId = bearerUser?.id
++          }
 +        }
-+      }
-+      if (userId) await this.onLogout?.(userId)
++        if (userId) await this.onLogout?.(userId)
 
-       // Clear refresh token cookie
-       res.clearCookie('refresh_token', {
+-          if (authMethod === 'openid' || authMethod === 'openid-mobile') {
+-            logoutUrl = this.oidcAuthStrategy.getEndSessionUrl(req, req.cookies.openid_id_token, authMethod)
+-            res.clearCookie('openid_id_token')
++        res.clearCookie('refresh_token', { path: '/' })
++
++        if (allDevices) {
++          await this.tokenManager.invalidateAllSessionsForRefreshToken(refreshToken)
++        } else if (refreshToken) {
++          if (!(await this.tokenManager.invalidateRefreshToken(refreshToken))) {
++            return res.sendStatus(500)
+           }
++        } else {
++          Logger.info('[Auth] logout: No refresh token on request')
++        }
+
+-          // Tell the user agent (browser) to redirect to the authentification provider's logout URL
+-          // (or redirect_url: null if we don't have one)
+-          res.send({ redirect_url: logoutUrl })
++        await new Promise((resolve, reject) => {
++          req.logout(error => error ? reject(error) : resolve())
++        })
++
++        const authMethod = req.cookies.auth_method
++        res.clearCookie('auth_method')
++
++        let logoutUrl = null
++        if (authMethod === 'openid' || authMethod === 'openid-mobile') {
++          logoutUrl = this.oidcAuthStrategy.getEndSessionUrl(req, req.cookies.openid_id_token, authMethod)
++          res.clearCookie('openid_id_token')
+         }
+-      })
++
++        res.send({ redirect_url: logoutUrl })
++      } catch {
++        Logger.error('[Auth] Logout could not complete')
++        if (!res.headersSent) res.sendStatus(500)
++      }
+     })
+   }
+   // #endregion
 --- a/server/Server.js
 +++ b/server/Server.js
 @@ -1,3 +1,4 @@
@@ -417,14 +485,16 @@
        SocketAuthority.clientEmitter(req.user.id, 'user_updated', user.toOldJSONForBrowser())
      }
 
-@@ -398,6 +399,7 @@
-     Logger.info(`[UserController] Updated ${sessionsUpdated} playback sessions to remove user id`)
+@@ -372,7 +373,8 @@
+       return res.sendStatus(403)
+     }
 
-     const userJson = user.toOldJSONForBrowser()
+-    // Todo: check if user is logged in and cancel streams
++    // Closing an active session can flush a final listening-history write.
 +    await this.playbackSessionManager.revokeUserSessions(user.id)
-     await user.destroy()
-     SocketAuthority.adminEmitter('user_removed', userJson)
-     res.json({
+
+     // Remove user playlists
+     const userPlaylists = await Database.playlistModel.findAll({
 --- a/server/managers/PlaybackSessionManager.js
 +++ b/server/managers/PlaybackSessionManager.js
 @@ -1,4 +1,6 @@

@@ -1,0 +1,131 @@
+--- a/assets/app.css
++++ b/assets/app.css
+@@ -5,8 +5,15 @@
+ @import './absicons.css';
+
+ :root {
++  --media-player-height: 192px;
+   --bookshelf-texture-img: url(~static/textures/wood_default.jpg);
+   --bookshelf-divider-bg: linear-gradient(180deg, rgba(149, 119, 90, 1) 0%, rgba(103, 70, 37, 1) 17%, rgba(103, 70, 37, 1) 88%, rgba(71, 48, 25, 1) 100%);
++}
++
++@media (min-width: 1024px) {
++  :root {
++    --media-player-height: 160px;
++  }
+ }
+
+ .page {
+@@ -16,8 +23,8 @@
+ }
+
+ .page.streaming {
+-  height: calc(100% - 64px - 165px);
+-  max-height: calc(100% - 64px - 165px);
++  height: calc(100% - 64px - var(--media-player-height) - 5px);
++  max-height: calc(100% - 64px - var(--media-player-height) - 5px);
+ }
+
+ #bookshelf {
+--- a/components/app/Appbar.vue
++++ b/components/app/Appbar.vue
+@@ -1,6 +1,6 @@
+ <template>
+-  <div class="w-full h-16 bg-primary relative">
+-    <div id="appbar" role="toolbar" aria-label="Appbar" class="absolute top-0 bottom-0 left-0 w-full h-full px-2 md:px-6 py-1 z-60">
++  <div class="w-full h-16 bg-primary relative z-60">
++    <div id="appbar" role="toolbar" aria-label="Appbar" class="absolute top-0 bottom-0 left-0 w-full h-full px-2 md:px-6 py-1">
+       <div class="flex h-full items-center">
+         <nuxt-link to="/">
+           <img src="~static/icon.svg" :alt="$strings.ButtonHome" class="w-8 min-w-8 h-8 mr-2 sm:w-10 sm:min-w-10 sm:h-10 sm:mr-4" />
+--- a/components/app/MediaPlayerContainer.vue
++++ b/components/app/MediaPlayerContainer.vue
+@@ -1,6 +1,6 @@
+ <template>
+-  <div v-if="streamLibraryItem" id="mediaPlayerContainer" class="w-full fixed bottom-0 left-0 right-0 h-48 lg:h-40 z-50 bg-primary px-2 lg:px-4 pb-1 lg:pb-4 pt-2">
+-    <div class="absolute left-2 top-2 lg:left-4 cursor-pointer">
++  <div v-if="streamLibraryItem" id="mediaPlayerContainer" class="w-full fixed bottom-0 left-0 right-0 z-50 bg-primary px-2 lg:px-4 pb-1 lg:pb-4 pt-2">
++    <div class="player-cover-frame absolute left-2 top-2 lg:left-4 cursor-pointer" :style="{ width: bookCoverWidth + 'px', height: bookCoverWidth * coverAspectRatio + 'px' }">
+       <covers-book-cover expand-on-click :library-item="streamLibraryItem" :width="bookCoverWidth" :book-cover-aspect-ratio="coverAspectRatio" />
+     </div>
+     <div class="flex items-start mb-6 lg:mb-0" :class="isSquareCover ? 'pl-18 sm:pl-24' : 'pl-12 sm:pl-16'">
+@@ -568,6 +568,12 @@
+
+ <style>
+ #mediaPlayerContainer {
++  height: var(--media-player-height);
+   box-shadow: 0px -6px 8px #1111113f;
+ }
++
++.player-cover-frame {
++  overflow: hidden;
++  z-index: 0;
++}
+ </style>
+--- a/components/app/SideRail.vue
++++ b/components/app/SideRail.vue
+@@ -1,9 +1,9 @@
+ <template>
+-  <div role="toolbar" aria-orientation="vertical" aria-label="Library Sidebar" class="w-20 bg-bg h-full fixed left-0 box-shadow-side z-50" style="min-width: 80px" :style="{ top: offsetTop + 'px' }">
++  <div role="toolbar" aria-orientation="vertical" aria-label="Library Sidebar" class="library-side-rail w-20 bg-bg fixed left-0 box-shadow-side z-50" :class="{ 'player-open': streamLibraryItem }">
+     <!-- ugly little workaround to cover up the shadow overlapping the bookshelf toolbar -->
+     <div v-if="isShowingBookshelfToolbar" class="absolute top-0 -right-4 w-4 bg-bg h-10 pointer-events-none" />
+
+-    <div id="siderail-buttons-container" role="navigation" aria-label="Library Navigation" :class="{ 'player-open': streamLibraryItem }" class="w-full overflow-y-auto overflow-x-hidden">
++    <div id="siderail-buttons-container" role="navigation" aria-label="Library Navigation" class="w-full overflow-y-auto overflow-x-hidden">
+       <nuxt-link :to="`/library/${currentLibraryId}`" class="w-full h-20 flex flex-col items-center justify-center text-white border-b border-primary/70 hover:bg-primary cursor-pointer relative" :class="homePage ? 'bg-primary/80' : 'bg-bg/60'">
+         <span class="material-symbols text-2xl">home</span>
+
+@@ -104,7 +104,7 @@
+       </nuxt-link>
+     </div>
+
+-    <div class="w-full h-12 px-1 py-2 border-t border-black/20 bg-bg absolute left-0" :style="{ bottom: streamLibraryItem ? '224px' : '65px' }">
++    <div class="w-full h-12 px-1 py-2 border-t border-black/20 bg-bg absolute left-0 bottom-0">
+       <p class="underline font-mono text-xs text-center text-gray-300 leading-3 mb-1 cursor-pointer" @click="clickChangelog">v{{ $config.version }}</p>
+       <a v-if="hasUpdate" :href="githubTagUrl" target="_blank" class="text-warning text-xxs text-center block leading-3">Update</a>
+       <p v-else class="text-xxs text-gray-400 leading-3 text-center italic">{{ Source }}</p>
+@@ -132,9 +132,6 @@
+       if (!this.$route.name) return false
+       return this.$route.name.startsWith('library')
+     },
+-    offsetTop() {
+-      return 64
+-    },
+     userIsAdminOrUp() {
+       return this.$store.getters['user/getIsAdminOrUp']
+     },
+@@ -222,10 +219,15 @@
+ </script>
+
+ <style>
++.library-side-rail {
++  top: 64px;
++  bottom: 0;
++  min-width: 80px;
++}
++.library-side-rail.player-open {
++  bottom: var(--media-player-height);
++}
+ #siderail-buttons-container {
+-  max-height: calc(100vh - 64px - 48px);
+-}
+-#siderail-buttons-container.player-open {
+-  max-height: calc(100vh - 64px - 48px - 160px);
++  max-height: calc(100% - 48px);
+ }
+ </style>
+--- a/pages/item/_id/index.vue
++++ b/pages/item/_id/index.vue
+@@ -815,6 +815,11 @@
+ </script>
+
+ <style scoped>
++#item-page-wrapper {
++  position: relative;
++  z-index: 0;
++}
++
+ .item-cover-size {
+   width: var(--item-cover-width);
+   height: var(--item-cover-height);

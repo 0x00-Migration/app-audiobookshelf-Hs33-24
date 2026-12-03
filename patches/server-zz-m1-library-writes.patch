@@ -1,5 +1,5 @@
 diff --git a/server/controllers/CollectionController.js b/server/controllers/CollectionController.js
-index 7be0c5f..1020d1c 100644
+index 7be0c5f..cf015f8 100644
 --- a/server/controllers/CollectionController.js
 +++ b/server/controllers/CollectionController.js
 @@ -19,6 +19,53 @@ const RssFeedManager = require('../managers/RssFeedManager')
@@ -56,7 +56,8 @@ index 7be0c5f..1020d1c 100644
  class CollectionController {
    constructor() {}
  
-@@ -35,7 +82,7 @@ class CollectionController {
+@@ -35,7 +82,8 @@ class CollectionController {
++    if (typeof reqBody.name !== 'string') return res.status(400).send('Invalid collection data')
      const nameCleaned = htmlSanitizer.stripAllTags(reqBody.name)
  
      // Validation
@@ -65,7 +66,7 @@ index 7be0c5f..1020d1c 100644
        return res.status(400).send('Invalid collection data')
      }
      if (reqBody.description && typeof reqBody.description !== 'string') {
-@@ -45,56 +92,33 @@ class CollectionController {
+@@ -45,56 +93,33 @@ class CollectionController {
        Logger.warn(`[CollectionController] User "${req.user.username}" attempted to create collection in inaccessible library ${reqBody.libraryId}`)
        return res.sendStatus(403)
      }
@@ -137,7 +138,7 @@ index 7be0c5f..1020d1c 100644
  
      const jsonExpanded = await newCollection.getOldJsonExpanded(req.user)
      if (jsonExpanded) SocketAuthority.clientEmitter(req.user.id, 'collection_added', jsonExpanded)
-@@ -231,31 +255,7 @@ class CollectionController {
+@@ -231,31 +256,7 @@ class CollectionController {
     * @param {Response} res
     */
    async addBook(req, res) {
@@ -170,7 +171,7 @@ index 7be0c5f..1020d1c 100644
    }
  
    /**
-@@ -315,57 +315,7 @@ class CollectionController {
+@@ -315,57 +316,7 @@ class CollectionController {
     * @param {Response} res
     */
    async addBatch(req, res) {
