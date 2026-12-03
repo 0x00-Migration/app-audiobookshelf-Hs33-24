@@ -1,0 +1,789 @@
+--- a/components/app/BookShelfToolbar.vue
++++ b/components/app/BookShelfToolbar.vue
+@@ -534,19 +534,17 @@
+     },
+     markSeriesFinished() {
+       const newIsFinished = !this.isSeriesFinished
++      const updateProgressPayloads = this.seriesLibraryItemIds.map((libraryItemId) => ({
++        libraryItemId,
++        isFinished: newIsFinished,
++        progressRevision: this.$store.getters['user/getObservedProgressRevision']({ libraryItemId }) ?? null
++      }))
+
+       const payload = {
+         message: newIsFinished ? this.$strings.MessageConfirmMarkSeriesFinished : this.$strings.MessageConfirmMarkSeriesNotFinished,
+         callback: (confirmed) => {
+           if (confirmed) {
+             this.processingSeries = true
+-            const updateProgressPayloads = this.seriesLibraryItemIds.map((lid) => {
+-              return {
+-                libraryItemId: lid,
+-                isFinished: newIsFinished
+-              }
+-            })
+-            console.log('Progress payloads', updateProgressPayloads)
+             this.$axios
+               .patch(`/api/me/progress/batch/update`, updateProgressPayloads)
+               .then(() => {
+--- a/components/app/MediaPlayerContainer.vue
++++ b/components/app/MediaPlayerContainer.vue
+@@ -328,9 +328,8 @@
+       this.seek(bookmark.time)
+       this.showBookmarksModal = false
+     },
+-    closePlayer() {
+-      this.playerHandler.closePlayer()
+-      this.$store.commit('setMediaPlaying', null)
++    async closePlayer() {
++      if (await this.playerHandler.closePlayer()) this.$store.commit('setMediaPlaying', null)
+     },
+     mediaSessionPlay() {
+       console.log('Media session play')
+@@ -543,6 +542,11 @@
+     }
+   },
+   mounted() {
++    // The host can wait for a normal close; the periodic checkpoint covers abrupt termination.
++    import(/* webpackIgnore: true */ 'acde:window').then(({ window: hostWindow }) => {
++      if (this._isDestroyed) return
++      this.removeBeforeClose = hostWindow.on('beforeclose', () => this.playerHandler.closePlayer(2200))
++    }).catch(() => {})
+     this.$eventBus.$on('cast-session-active', this.castSessionActive)
+     this.$eventBus.$on('playback-seek', this.seek)
+     this.$eventBus.$on('playback-time-update', this.playbackTimeUpdate)
+@@ -551,6 +555,7 @@
+     this.$eventBus.$on('pause-item', this.pauseItem)
+   },
+   beforeDestroy() {
++    this.removeBeforeClose?.()
+     this.$eventBus.$off('cast-session-active', this.castSessionActive)
+     this.$eventBus.$off('playback-seek', this.seek)
+     this.$eventBus.$off('playback-time-update', this.playbackTimeUpdate)
+--- a/components/cards/LazyBookCard.vue
++++ b/components/cards/LazyBookCard.vue
+@@ -721,13 +721,17 @@
+       }
+       this.$emit('edit', this.libraryItem)
+     },
+-    toggleFinished(confirmed = false) {
++    toggleFinished(confirmed = false, observedUpdate) {
++      const updatePayload = observedUpdate || {
++        isFinished: !this.itemIsFinished,
++        progressRevision: this.store.getters['user/getObservedProgressRevision']({ libraryItemId: this.libraryItemId, episodeId: this.recentEpisode?.id }) ?? null
++      }
+       if (!this.itemIsFinished && this.userProgressPercent > 0 && !confirmed) {
+         const payload = {
+           message: this.$getString('MessageConfirmMarkItemFinished', [this.displayTitle]),
+           callback: (confirmed) => {
+             if (confirmed) {
+-              this.toggleFinished(true)
++              this.toggleFinished(true, updatePayload)
+             }
+           },
+           type: 'yesNo'
+@@ -736,9 +740,6 @@
+         return
+       }
+
+-      var updatePayload = {
+-        isFinished: !this.itemIsFinished
+-      }
+       this.processing = true
+
+       var apiEndpoint = `/api/me/progress/${this.libraryItemId}`
+--- a/components/modals/ListeningSessionModal.vue
++++ b/components/modals/ListeningSessionModal.vue
+@@ -207,7 +207,7 @@
+     closeSessionClick() {
+       this.processing = true
+       this.$axios
+-        .$post(`/api/session/${this._session.id}/close`)
++        .$post(`/api/sessions/${this._session.id}/stop`)
+         .then(() => {
+           this.show = false
+           this.$emit('closedSession')
+--- a/components/tables/podcast/LazyEpisodeRow.vue
++++ b/components/tables/podcast/LazyEpisodeRow.vue
+@@ -186,13 +186,17 @@
+         this.$emit('addToQueue', this.episode)
+       }
+     },
+-    toggleFinished(confirmed = false) {
++    toggleFinished(confirmed = false, observedUpdate) {
++      const updatePayload = observedUpdate || {
++        isFinished: !this.userIsFinished,
++        progressRevision: this.store.getters['user/getObservedProgressRevision']({ libraryItemId: this.libraryItemId, episodeId: this.episodeId }) ?? null
++      }
+       if (!this.userIsFinished && this.itemProgressPercent > 0 && !confirmed) {
+         const payload = {
+           message: this.$getString('MessageConfirmMarkItemFinished', [this.episodeTitle]),
+           callback: (confirmed) => {
+             if (confirmed) {
+-              this.toggleFinished(true)
++              this.toggleFinished(true, updatePayload)
+             }
+           },
+           type: 'yesNo'
+@@ -201,9 +205,6 @@
+         return
+       }
+
+-      const updatePayload = {
+-        isFinished: !this.userIsFinished
+-      }
+       this.isProcessingReadUpdate = true
+       this.axios
+         .$patch(`/api/me/progress/${this.libraryItemId}/${this.episodeId}`, updatePayload)
+--- a/pages/item/_id/index.vue
++++ b/pages/item/_id/index.vue
+@@ -500,13 +500,17 @@
+     openEbook() {
+       this.$store.commit('showEReader', { libraryItem: this.libraryItem, keepProgress: true })
+     },
+-    toggleFinished(confirmed = false) {
++    toggleFinished(confirmed = false, observedUpdate) {
++      const updatePayload = observedUpdate || {
++        isFinished: !this.userIsFinished,
++        progressRevision: this.$store.getters['user/getObservedProgressRevision']({ libraryItemId: this.libraryItemId }) ?? null
++      }
+       if (!this.userIsFinished && this.progressPercent > 0 && !confirmed) {
+         const payload = {
+           message: this.$getString('MessageConfirmMarkItemFinished', [this.title]),
+           callback: (confirmed) => {
+             if (confirmed) {
+-              this.toggleFinished(true)
++              this.toggleFinished(true, updatePayload)
+             }
+           },
+           type: 'yesNo'
+@@ -515,9 +519,6 @@
+         return
+       }
+
+-      var updatePayload = {
+-        isFinished: !this.userIsFinished
+-      }
+       this.isProcessingReadUpdate = true
+       this.$axios
+         .$patch(`/api/me/progress/${this.libraryItemId}`, updatePayload)
+@@ -601,27 +602,29 @@
+     },
+     clearProgressClick() {
+       if (!this.userMediaProgress) return
++      const { id, progressRevision } = this.userMediaProgress
+
+       const payload = {
+         message: this.$strings.MessageConfirmResetProgress,
+         callback: (confirmed) => {
+           if (confirmed) {
+-            this.clearProgress()
++            this.clearProgress(id, progressRevision)
+           }
+         },
+         type: 'yesNo'
+       }
+       this.$store.commit('globals/setConfirmPrompt', payload)
+     },
+-    clearProgress() {
++    clearProgress(id, progressRevision) {
+       this.resettingProgress = true
+       this.$axios
+-        .$delete(`/api/me/progress/${this.userMediaProgress.id}`)
++        .$delete(`/api/me/progress/${id}`, { data: { progressRevision: progressRevision ?? null } })
+         .then(() => {
+           console.log('Progress reset complete')
+         })
+         .catch((error) => {
+           console.error('Progress reset failed', error)
++          this.$toast.error(error.message)
+         })
+         .finally(() => {
+           this.resettingProgress = false
+--- a/pages/library/_library/podcast/latest.vue
++++ b/pages/library/_library/podcast/latest.vue
+@@ -145,7 +145,7 @@
+     }
+   },
+   methods: {
+-    async toggleEpisodeFinished(episode, confirmed = false) {
++    async toggleEpisodeFinished(episode, confirmed = false, observedUpdate) {
+       if (this.episodesProcessingMap[episode.id]) {
+         console.warn('Episode is already processing')
+         return
+@@ -153,12 +153,16 @@
+
+       const isFinished = !!episode.progress?.isFinished
+       const itemProgressPercent = episode.progress?.progress || 0
++      const updatePayload = observedUpdate || {
++        isFinished: !isFinished,
++        progressRevision: this.$store.getters['user/getObservedProgressRevision']({ libraryItemId: episode.libraryItemId, episodeId: episode.id }) ?? null
++      }
+       if (!isFinished && itemProgressPercent > 0 && !confirmed) {
+         const payload = {
+           message: this.$getString('MessageConfirmMarkItemFinished', [episode.title]),
+           callback: (confirmed) => {
+             if (confirmed) {
+-              this.toggleEpisodeFinished(episode, true)
++              this.toggleEpisodeFinished(episode, true, updatePayload)
+             }
+           },
+           type: 'yesNo'
+@@ -167,9 +171,6 @@
+         return
+       }
+
+-      const updatePayload = {
+-        isFinished: !isFinished
+-      }
+
+       this.$set(this.episodesProcessingMap, episode.id, true)
+
+--- a/players/LocalAudioPlayer.js
++++ b/players/LocalAudioPlayer.js
+@@ -45,6 +45,9 @@
+     this.player.addEventListener('error', this.evtError.bind(this))
+     this.player.addEventListener('loadedmetadata', this.evtLoadedMetadata.bind(this))
+     this.player.addEventListener('timeupdate', this.evtTimeupdate.bind(this))
++    this.player.addEventListener('seeked', () => {
++      if (!this.player.seeking) this.emit('seeked', this.getCurrentTime())
++    })
+
+     var mimeTypes = [
+       'audio/flac',
+@@ -280,7 +283,7 @@
+       this.player.currentTime = Math.max(0, offsetTime)
+     } else {
+       // Seeking Direct play
+-      if (time < this.currentTrack.startOffset || time > this.currentTrack.startOffset + this.currentTrack.duration) {
++      if (time < this.currentTrack.startOffset || time >= this.currentTrack.startOffset + this.currentTrack.duration) {
+         // Change Track
+         var trackIndex = this.audioTracks.findIndex((t) => time >= t.startOffset && time < t.startOffset + t.duration)
+         if (trackIndex >= 0) {
+--- a/players/PlayerHandler.js
++++ b/players/PlayerHandler.js
+@@ -19,10 +19,16 @@
+     this.startTime = 0
+
+     this.failedProgressSyncs = 0
+-    this.lastSyncTime = 0
+     this.listeningTimeSinceSync = 0
+-
++    this.progressEpoch = null
++    this.progressSequence = 0
++    this.sessionExpired = false
++    this.mediaReady = false
++    this.pendingSeek = null
++    this.prepareGeneration = 0
++    this.closePending = null
+     this.playInterval = null
++    this.heartbeatInterval = null
+   }
+
+   get isCasting() {
+@@ -113,6 +119,7 @@
+   setPlayerListeners() {
+     this.player.on('stateChange', this.playerStateChange.bind(this))
+     this.player.on('timeupdate', this.playerTimeupdate.bind(this))
++    this.player.on('seeked', this.finishSeek.bind(this))
+     this.player.on('buffertimeUpdate', this.playerBufferTimeUpdate.bind(this))
+     this.player.on('error', this.playerError.bind(this))
+     this.player.on('finished', this.playerFinished.bind(this))
+@@ -140,6 +147,7 @@
+
+   playerStateChange(state) {
+     console.log('[PlayerHandler] Player state change', state)
++    const wasPlaying = this.playerPlaying
+     this.playerState = state
+
+     if (this.playerState === 'PLAYING') {
+@@ -151,6 +159,7 @@
+
+     if (this.player) {
+       if (this.playerState === 'LOADED' || this.playerState === 'PLAYING') {
++        this.mediaReady = true
+         this.ctx.setDuration(this.getDuration())
+       }
+       if (this.playerState !== 'LOADING') {
+@@ -160,10 +169,26 @@
+
+     this.ctx.setPlaying(this.playerState === 'PLAYING')
+     this.ctx.playerLoading = this.playerState === 'LOADING'
++    if (wasPlaying && state === 'PAUSED' && !this.closePending) {
++      this.sendProgressSync(this.getCurrentTime())
++    }
+   }
+
+   playerTimeupdate(time) {
++    this.ctx.setCurrentTime(this.pendingSeek?.target ?? time)
++  }
++
++  clearPendingSeek() {
++    if (this.pendingSeek) clearTimeout(this.pendingSeek.timer)
++    this.pendingSeek = null
++  }
++
++  finishSeek(time) {
++    const pending = this.pendingSeek
++    this.clearPendingSeek()
++    if (!Number.isFinite(time)) return
+     this.ctx.setCurrentTime(time)
++    if (pending?.shouldSync && !this.closePending) this.sendProgressSync(time)
+   }
+
+   playerBufferTimeUpdate(buffertime) {
+@@ -180,7 +205,14 @@
+   }
+
+   async prepare(forceTranscode = false) {
+-    this.setSessionId(null) // Reset session
++    const generation = ++this.prepareGeneration
++    const oldSessionId = this.currentSessionId
++    if (oldSessionId && !this.sessionExpired) await this.sendCloseSession()
++    if (generation !== this.prepareGeneration) return
++    this.setSessionId(null)
++    this.stopPlayInterval()
++    clearInterval(this.heartbeatInterval)
++    this.listeningTimeSinceSync = 0
+
+     const payload = {
+       deviceInfo: {
+@@ -197,6 +229,7 @@
+     const session = await this.ctx.$axios.$post(path, payload).catch(() => {
+       console.error('Failed to start stream')
+     })
++    if (generation !== this.prepareGeneration || !session) return
+     this.prepareSession(session)
+   }
+
+@@ -208,7 +241,6 @@
+     this.playWhenReady = false
+     this.initialPlaybackRate = playbackRate
+     this.startTimeOverride = undefined
+-    this.lastSyncTime = 0
+     this.listeningTimeSinceSync = 0
+
+     this.prepareSession(session)
+@@ -216,6 +248,11 @@
+
+   prepareSession(session) {
+     this.failedProgressSyncs = 0
++    this.progressEpoch = session.progressEpoch
++    this.progressSequence = 0
++    this.sessionExpired = false
++    this.mediaReady = false
++    this.clearPendingSeek()
+     this.startTime = this.startTimeOverride !== undefined ? this.startTimeOverride : session.currentTime
+     this.setSessionId(session.id)
+     this.displayTitle = session.displayTitle
+@@ -230,26 +267,39 @@
+     }
+
+     this.player.set(this.libraryItem, audioTracks, this.isHlsTranscode, this.startTime, this.playWhenReady)
++    clearInterval(this.heartbeatInterval)
++    this.heartbeatInterval = setInterval(() => this.heartbeat(), 30_000)
+
+     // browser media session api
+     this.ctx.setMediaSession()
+   }
+
+-  closePlayer() {
+-    console.log('[PlayerHandler] Close Player')
+-    this.sendCloseSession()
+-    this.resetPlayer()
++  async closePlayer(timeout) {
++    if (this.closePending) return this.closePending
++    const sessionId = this.currentSessionId
++    const pending = this.sendCloseSession(timeout).then((ok) => {
++      if (ok && this.currentSessionId === sessionId) this.resetPlayer()
++      return ok
++    })
++    this.closePending = pending
++    try {
++      return await pending
++    } finally {
++      this.closePending = null
++    }
+   }
+
+   resetPlayer() {
+-    if (this.player) {
+-      this.player.destroy()
+-    }
++    this.prepareGeneration++
++    this.setSessionId(null)
++    clearInterval(this.heartbeatInterval)
++    if (this.player) this.player.destroy()
+     this.player = null
+     this.playerState = 'IDLE'
+     this.libraryItem = null
+-    this.setSessionId(null)
+     this.startTime = 0
++    this.mediaReady = false
++    this.clearPendingSeek()
+     this.stopPlayInterval()
+   }
+
+@@ -261,74 +311,84 @@
+     }
+   }
+
+-  /**
+-   * First sync happens after 20 seconds
+-   * subsequent syncs happen every 10 seconds
+-   */
+   startPlayInterval() {
+     clearInterval(this.playInterval)
+-    let lastTick = Date.now()
++    let lastTick = performance.now()
++    let lastWrite = lastTick
+     this.playInterval = setInterval(() => {
+-      // Update UI
+       if (!this.player) return
+-      const currentTime = this.player.getCurrentTime()
++      const currentTime = this.getCurrentTime()
+       this.ctx.setCurrentTime(currentTime)
+-
+-      const exactTimeElapsed = (Date.now() - lastTick) / 1000
+-      lastTick = Date.now()
+-      this.listeningTimeSinceSync += exactTimeElapsed
+-      const TimeToWaitBeforeSync = this.lastSyncTime > 0 ? 10 : 20
+-      if (this.listeningTimeSinceSync >= TimeToWaitBeforeSync) {
++      const now = performance.now()
++      this.listeningTimeSinceSync += (now - lastTick) / 1000
++      lastTick = now
++      if (now - lastWrite >= 5000 && !this.closePending) {
++        lastWrite = now
+         this.sendProgressSync(currentTime)
+       }
+     }, 1000)
+   }
+
+-  sendCloseSession() {
+-    let syncData = null
+-    if (this.player) {
+-      const listeningTimeToAdd = Math.max(0, Math.floor(this.listeningTimeSinceSync))
+-      // When opening player and quickly closing dont save progress
+-      if (listeningTimeToAdd > 20) {
+-        syncData = {
+-          timeListened: listeningTimeToAdd,
+-          currentTime: this.getCurrentTime()
++  sendCloseSession(timeout = 6000) {
++    if (!this.currentSessionId || this.sessionExpired) return Promise.resolve(true)
++    return this.writeProgress('close', this.getCurrentTime(), timeout)
++  }
++
++  sendProgressSync(currentTime) {
++    return this.writeProgress('sync', currentTime, 9000)
++  }
++
++  async writeProgress(action, currentTime, timeout) {
++    const sessionId = this.currentSessionId
++    if (!sessionId || this.sessionExpired || !Number.isFinite(currentTime)) return !sessionId
++    const seq = ++this.progressSequence
++    const timeListened = Math.max(0, Math.floor(this.listeningTimeSinceSync))
++    this.listeningTimeSinceSync -= timeListened
++    try {
++      const result = await this.ctx.$axios.$post(`/api/session/${sessionId}/${action}`, {
++        currentTime: Math.max(0, currentTime),
++        timeListened,
++        epoch: this.progressEpoch,
++        seq
++      }, { timeout, progress: false })
++      if (result?.mediaProgress) {
++        this.ctx.$store.commit('user/updateMediaProgress', { id: result.mediaProgress.id, data: result.mediaProgress })
++      }
++      if (this.currentSessionId === sessionId && this.progressSequence === seq) this.failedProgressSyncs = 0
++      return true
++    } catch (error) {
++      const terminal = [404, 409].includes(error.response?.status)
++      if (this.currentSessionId === sessionId && this.progressSequence === seq) {
++        if (terminal) {
++          this.markSessionUnavailable()
++        } else {
++          this.failedProgressSyncs++
++          if (action === 'close' || this.failedProgressSyncs === 1) this.ctx.showFailedProgressSyncs()
+         }
+       }
+-    }
+-    this.listeningTimeSinceSync = 0
+-    this.lastSyncTime = 0
+-    return this.ctx.$axios.$post(`/api/session/${this.currentSessionId}/close`, syncData, { timeout: 6000, progress: false }).catch(() => {
+-      console.error('Failed to close session')
+-    })
+-  }
+-
+-  sendProgressSync(currentTime) {
+-    const diffSinceLastSync = Math.abs(this.lastSyncTime - currentTime)
+-    if (diffSinceLastSync < 1) return
+-
+-    this.lastSyncTime = currentTime
+-    const listeningTimeToAdd = Math.max(0, Math.floor(this.listeningTimeSinceSync))
+-    const syncData = {
+-      timeListened: listeningTimeToAdd,
+-      currentTime
+-    }
+-
+-    this.listeningTimeSinceSync = 0
+-    this.ctx.$axios
+-      .$post(`/api/session/${this.currentSessionId}/sync`, syncData, { timeout: 9000, progress: false })
+-      .then(() => {
+-        this.failedProgressSyncs = 0
+-      })
+-      .catch(() => {
+-        console.error('Failed to update session progress')
+-        // After 4 failed sync attempts show an alert toast
+-        this.failedProgressSyncs++
+-        if (this.failedProgressSyncs >= 4) {
+-          this.ctx.showFailedProgressSyncs()
+-          this.failedProgressSyncs = 0
+-        }
+-      })
++      // The server says this session cannot save. Closing the local player must still work.
++      return action === 'close' && terminal
++    }
++  }
++
++  async heartbeat() {
++    const sessionId = this.currentSessionId
++    if (!sessionId || this.sessionExpired || this.closePending || document.visibilityState === 'hidden') return
++    try {
++      await this.ctx.$axios.$post(`/api/session/${sessionId}/heartbeat`, { epoch: this.progressEpoch }, { progress: false })
++    } catch (error) {
++      if (this.currentSessionId === sessionId && [404, 409].includes(error.response?.status)) {
++        this.markSessionUnavailable()
++      }
++    }
++  }
++
++  markSessionUnavailable() {
++    this.sessionExpired = true
++    this.clearPendingSeek()
++    this.stopPlayInterval()
++    if (this.playerPlaying) this.player?.pause()
++    this.ctx.showFailedProgressSyncs()
+   }
+
+   stopPlayInterval() {
+@@ -337,11 +397,19 @@
+   }
+
+   playPause() {
+-    if (this.player) this.player.playPause()
++    if (this.playerPlaying) this.pause()
++    else this.play()
+   }
+
+   play() {
+-    if (this.player) this.player.play()
++    if (!this.player) return
++    if (this.sessionExpired) {
++      this.startTimeOverride = undefined
++      this.playWhenReady = true
++      this.prepare()
++    } else {
++      this.player.play()
++    }
+   }
+
+   pause() {
+@@ -349,7 +417,9 @@
+   }
+
+   getCurrentTime() {
+-    return this.player ? this.player.getCurrentTime() : 0
++    if (this.pendingSeek) return this.pendingSeek.target
++    if (!this.mediaReady) return this.startTime
++    return this.player?.getCurrentTime() ?? 0
+   }
+
+   getDuration() {
+@@ -382,13 +452,14 @@
+   }
+
+   seek(time, shouldSync = true) {
+-    if (!this.player) return
++    if (!this.player || !Number.isFinite(time) || time < 0) return
++    this.clearPendingSeek()
++    const timer = setTimeout(() => this.finishSeek(this.player?.getCurrentTime()), 1500)
++    this.pendingSeek = { target: time, shouldSync, timer }
+     this.player.seek(time, this.playerPlaying)
+-    this.ctx.setCurrentTime(time)
+-
+-    // Update progress if paused
+-    if (!this.playerPlaying && shouldSync) {
+-      this.sendProgressSync(time)
++    if (this.pendingSeek) {
++      this.ctx.setCurrentTime(time)
++      if (shouldSync) this.sendProgressSync(time)
+     }
+   }
+ }
+--- a/plugins/axios.js
++++ b/plugins/axios.js
+@@ -48,18 +48,67 @@
+     failedQueue = []
+   }
+
++  function progressMutation(config) {
++    if (config?.method !== 'patch' && config?.method !== 'delete') return null
++    return /^\/api\/me\/progress\/([^/]+)(?:\/([^/]+))?$/.exec(config.url?.split(/[?#]/, 1)[0])
++  }
++
++  function addObservedProgressRevision(config, match) {
++    const observeRevision = store.getters['user/getObservedProgressRevision']
++    let payload = config.data
++    if (typeof payload === 'string') {
++      try {
++        payload = payload.trim() ? JSON.parse(payload) : undefined
++      } catch {
++        return
++      }
++    }
++
++    if (config.method === 'patch' && match[1] === 'batch' && match[2] === 'update') {
++      if (!Array.isArray(payload)) return
++      config.data = payload.map((item) => (
++        item && typeof item.libraryItemId === 'string' && item.progressRevision === undefined
++          ? { ...item, progressRevision: observeRevision?.(item) }
++          : item
++      ))
++    } else if (config.method === 'patch' || !match[2]) {
++      if (payload !== undefined && (typeof payload !== 'object' || !payload || Array.isArray(payload))) return
++      if (payload?.progressRevision !== undefined) return
++      let target
++      try {
++        target = config.method === 'delete'
++          ? { progressId: decodeURIComponent(match[1]) }
++          : { libraryItemId: decodeURIComponent(match[1]), episodeId: match[2] && decodeURIComponent(match[2]) }
++      } catch {
++        return
++      }
++      config.data = { ...payload, progressRevision: observeRevision?.(target) }
++    }
++  }
++
+   $axios.onRequest((config) => {
+     if (!config.url) {
+       console.error('Axios request missing URL')
+-      return
+-    }
+-    if (config.url.startsWith('http:') || config.url.startsWith('https:')) {
+-      return
+-    }
++      return config
++    }
++    if (/^(?:https?:)?\/\//.test(config.url)) return config
++
++    const mutation = progressMutation(config)
++    // A 401 retry preserves the original observed version even if the displayed state has moved.
++    if (mutation && !config._retry) addObservedProgressRevision(config, mutation)
++
+     const bearerToken = store.getters['user/getToken']
+     if (bearerToken) {
+       config.headers.common['Authorization'] = `Bearer ${bearerToken}`
+     }
++    return config
++  })
++
++  $axios.onResponse((response) => {
++    const { config, data } = response
++    if (progressMutation(config) && data?.progressSnapshot) store.commit('user/observeProgressSnapshot', data.progressSnapshot)
++    if (config?.method === 'get' && config.url === '/api/me/progress') store.commit('user/observeProgressSnapshot', data)
++    return response
+   })
+
+   $axios.onError(async (error) => {
+@@ -67,6 +116,9 @@
+     const safeError = publicRequestError(error)
+     if (safeError.__CANCEL__) throw safeError
+     const code = safeError.response?.status
++    if (code === 409 && progressMutation(originalRequest) && error.response?.data?.progressSnapshot) {
++      store.commit('user/observeProgressSnapshot', error.response.data.progressSnapshot)
++    }
+
+     // The local backend can serve the SPA while it initializes its database.
+     const { method, url } = originalRequest || {}
+--- a/store/user.js
++++ b/store/user.js
+@@ -1,3 +1,21 @@
++const progressKey = ({ libraryItemId, episodeId }) => `${libraryItemId}/${episodeId || ''}`
++
++function mergeObservedProgress(previous, snapshot) {
++  const observed = new Map([...previous.mediaProgress, ...previous.progressTombstones].map((entry) => [progressKey(entry), entry]))
++  for (const entry of [...snapshot.mediaProgress, ...snapshot.progressTombstones]) {
++    if (!Number.isSafeInteger(entry?.progressRevision) || !entry.libraryItemId) continue
++    const key = progressKey(entry)
++    if (!observed.has(key) || entry.progressRevision >= observed.get(key).progressRevision) observed.set(key, entry)
++  }
++  const mediaProgress = []
++  const progressTombstones = []
++  for (const entry of observed.values()) {
++    const target = entry.id ? mediaProgress : progressTombstones
++    target.push(entry)
++  }
++  return { mediaProgress, progressTombstones }
++}
++
+ export const state = () => ({
+   user: null,
+   accessToken: null,
+@@ -37,6 +55,15 @@
+         return li.libraryItemId == libraryItemId
+       })
+     },
++  getObservedProgressRevision: ({ user }) => ({ libraryItemId, episodeId, progressId }) => {
++    if (!Array.isArray(user?.progressTombstones) || !Array.isArray(user.mediaProgress)) return undefined
++    if (progressId) return user.mediaProgress.find(({ id }) => id === progressId)?.progressRevision
++    const key = progressKey({ libraryItemId, episodeId })
++    const observed = user.mediaProgress.find((record) => progressKey(record) === key) ||
++      user.progressTombstones.find((record) => progressKey(record) === key)
++    // The versioned full snapshot also observes the absence of an untouched item.
++    return observed ? observed.progressRevision : 0
++  },
+   getUserBookmarksForItem: (state) => (libraryItemId) => {
+     if (!state.user?.bookmarks) return []
+     return state.user.bookmarks.filter((bm) => bm.libraryItemId === libraryItemId)
+@@ -171,7 +198,29 @@
+
+ export const mutations = {
+   setUser(state, user) {
+-    state.user = user
++    const previous = state.user
++    if (user && user.id === previous?.id && Array.isArray(previous.progressTombstones)) {
++      if (Array.isArray(user.progressTombstones)) {
++        state.user = { ...user, ...mergeObservedProgress(previous, user) }
++      } else {
++        const incoming = new Map((user.mediaProgress || []).map((entry) => [entry.id, entry]))
++        const mediaProgress = previous.mediaProgress.map((entry) => {
++          const update = incoming.get(entry.id)
++          return update?.lastUpdate === entry.lastUpdate && update.currentTime === entry.currentTime
++            ? { ...entry, hideFromContinueListening: update.hideFromContinueListening }
++            : entry
++        })
++        state.user = { ...user, mediaProgress, progressTombstones: previous.progressTombstones }
++      }
++    } else {
++      state.user = user
++    }
++  },
++  observeProgressSnapshot(state, snapshot) {
++    if (!state.user || snapshot?.userId !== state.user.id || !Array.isArray(snapshot.mediaProgress) ||
++        !Array.isArray(snapshot.progressTombstones)) return
++    const previous = Array.isArray(state.user.progressTombstones) ? state.user : { mediaProgress: [], progressTombstones: [] }
++    state.user = { ...state.user, ...mergeObservedProgress(previous, snapshot) }
+   },
+   setAccessToken(state, token) {
+     if (!token) {
+@@ -183,8 +232,10 @@
+     }
+   },
+   updateMediaProgress(state, { id, data }) {
+-    if (!state.user) return
+-    if (!data) {
++    if (!state.user || (data?.userId && data.userId !== state.user.id)) return
++    if (Number.isSafeInteger(data?.progressRevision) && Array.isArray(state.user.progressTombstones)) {
++      state.user = { ...state.user, ...mergeObservedProgress(state.user, { mediaProgress: [data], progressTombstones: [] }) }
++    } else if (!data) {
+       state.user.mediaProgress = state.user.mediaProgress.filter((lip) => lip.id != id)
+     } else {
+       var indexOf = state.user.mediaProgress.findIndex((lip) => lip.id == id)

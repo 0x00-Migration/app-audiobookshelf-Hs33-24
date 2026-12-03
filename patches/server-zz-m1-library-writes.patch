@@ -1,0 +1,517 @@
+diff --git a/server/controllers/CollectionController.js b/server/controllers/CollectionController.js
+index 7be0c5f..1020d1c 100644
+--- a/server/controllers/CollectionController.js
++++ b/server/controllers/CollectionController.js
+@@ -19,6 +19,53 @@ const RssFeedManager = require('../managers/RssFeedManager')
+  * @typedef {RequestWithUser & RequestEntityObject} CollectionControllerRequest
+  */
+ 
++function bookIds(value) {
++  if (!Array.isArray(value) || !value.every(id => typeof id === 'string' && id)) return []
++  return [...new Set(value)]
++}
++
++async function loadBooks(user, libraryId, ids, transaction) {
++  const libraryItems = await Database.libraryItemModel.findAll({
++    attributes: ['id', 'mediaId', 'mediaType', 'libraryId'],
++    include: [{ model: Database.bookModel, attributes: ['id', 'explicit', 'tags'], required: true }],
++    where: { id: ids, libraryId, mediaType: 'book' },
++    transaction
++  })
++  const visibleById = new Map(libraryItems
++    .filter(item => item.media && user.checkCanAccessLibraryItem(item))
++    .map(item => [item.id, item]))
++  return ids.map(id => visibleById.get(id)).filter(Boolean)
++}
++
++async function appendBooks(req, res, ids) {
++  if (!ids.length) return res.status(400).send('Invalid request body')
++  let changed
++  try {
++    changed = await Database.sequelize.transaction({ type: Sequelize.Transaction.TYPES.IMMEDIATE }, async transaction => {
++      const books = await loadBooks(req.user, req.collection.libraryId, ids, transaction)
++      if (books.length !== ids.length) return null
++      const current = await req.collection.getCollectionBooks({ transaction })
++      const present = new Set(current.map(book => book.bookId))
++      const additions = books.filter(book => !present.has(book.mediaId))
++      if (!additions.length) return false
++      let order = current.reduce((last, book) => Math.max(last, book.order), 0)
++      await Database.collectionBookModel.bulkCreate(additions.map(book => ({
++        collectionId: req.collection.id,
++        bookId: book.mediaId,
++        order: ++order
++      })), { transaction })
++      return true
++    })
++  } catch {
++    Logger.error('[CollectionController] Could not add books')
++    return res.status(500).send('Failed to add books')
++  }
++  if (changed === null) return res.status(400).send('Invalid request body. Invalid books')
++  const jsonExpanded = await req.collection.getOldJsonExpanded(req.user)
++  if (changed && jsonExpanded) SocketAuthority.clientEmitter(req.user.id, 'collection_updated', jsonExpanded)
++  res.json(jsonExpanded)
++}
++
+ class CollectionController {
+   constructor() {}
+ 
+@@ -35,7 +82,7 @@ class CollectionController {
+     const nameCleaned = htmlSanitizer.stripAllTags(reqBody.name)
+ 
+     // Validation
+-    if (!nameCleaned || !reqBody.libraryId) {
++    if (!nameCleaned.trim() || typeof reqBody.libraryId !== 'string' || !reqBody.libraryId) {
+       return res.status(400).send('Invalid collection data')
+     }
+     if (reqBody.description && typeof reqBody.description !== 'string') {
+@@ -45,56 +92,33 @@ class CollectionController {
+       Logger.warn(`[CollectionController] User "${req.user.username}" attempted to create collection in inaccessible library ${reqBody.libraryId}`)
+       return res.sendStatus(403)
+     }
+-    const libraryItemIds = (reqBody.books || []).filter((b) => !!b && typeof b == 'string')
++    const libraryItemIds = bookIds(reqBody.books)
+     if (!libraryItemIds.length) {
+       return res.status(400).send('Invalid collection data. No books')
+     }
+ 
+-    // Load library items
+-    const libraryItems = await Database.libraryItemModel.findAll({
+-      attributes: ['id', 'mediaId', 'mediaType', 'libraryId'],
+-      where: {
+-        id: libraryItemIds,
+-        libraryId: reqBody.libraryId,
+-        mediaType: 'book'
+-      }
+-    })
+-    if (libraryItems.length !== libraryItemIds.length) {
+-      return res.status(400).send('Invalid collection data. Invalid books')
+-    }
+-
+-    /** @type {import('../models/Collection')} */
+-    let newCollection = null
+-
+-    const transaction = await Database.sequelize.transaction()
++    let newCollection
+     try {
+-      // Create collection
+-      newCollection = await Database.collectionModel.create(
+-        {
++      newCollection = await Database.sequelize.transaction({ type: Sequelize.Transaction.TYPES.IMMEDIATE }, async transaction => {
++        const books = await loadBooks(req.user, reqBody.libraryId, libraryItemIds, transaction)
++        if (books.length !== libraryItemIds.length) return null
++        const collection = await Database.collectionModel.create({
+           libraryId: reqBody.libraryId,
+           name: nameCleaned,
+           description: reqBody.description || null
+-        },
+-        { transaction }
+-      )
+-
+-      // Create collectionBooks
+-      const collectionBookPayloads = libraryItemIds.map((llid, index) => {
+-        const libraryItem = libraryItems.find((li) => li.id === llid)
+-        return {
+-          collectionId: newCollection.id,
+-          bookId: libraryItem.mediaId,
++        }, { transaction })
++        await Database.collectionBookModel.bulkCreate(books.map((book, index) => ({
++          collectionId: collection.id,
++          bookId: book.mediaId,
+           order: index + 1
+-        }
++        })), { transaction })
++        return collection
+       })
+-      await Database.collectionBookModel.bulkCreate(collectionBookPayloads, { transaction })
+-
+-      await transaction.commit()
+-    } catch (error) {
+-      await transaction.rollback()
+-      Logger.error('[CollectionController] create:', error)
++    } catch {
++      Logger.error('[CollectionController] Could not create collection')
+       return res.status(500).send('Failed to create collection')
+     }
++    if (!newCollection) return res.status(400).send('Invalid collection data. Invalid books')
+ 
+     const jsonExpanded = await newCollection.getOldJsonExpanded(req.user)
+     if (jsonExpanded) SocketAuthority.clientEmitter(req.user.id, 'collection_added', jsonExpanded)
+@@ -231,31 +255,7 @@ class CollectionController {
+    * @param {Response} res
+    */
+   async addBook(req, res) {
+-    const libraryItem = await Database.libraryItemModel.findByPk(req.body.id, {
+-      attributes: ['libraryId', 'mediaId']
+-    })
+-    if (!libraryItem) {
+-      return res.status(404).send('Book not found')
+-    }
+-    if (libraryItem.libraryId !== req.collection.libraryId) {
+-      return res.status(400).send('Book in different library')
+-    }
+-
+-    // Check if book is already in collection
+-    const collectionBooks = await req.collection.getCollectionBooks()
+-    if (collectionBooks.some((cb) => cb.bookId === libraryItem.mediaId)) {
+-      return res.status(400).send('Book already in collection')
+-    }
+-
+-    // Create collectionBook record
+-    await Database.collectionBookModel.create({
+-      collectionId: req.collection.id,
+-      bookId: libraryItem.mediaId,
+-      order: collectionBooks.length + 1
+-    })
+-    const jsonExpanded = await req.collection.getOldJsonExpanded(req.user)
+-    if (jsonExpanded) SocketAuthority.clientEmitter(req.user.id, 'collection_updated', jsonExpanded)
+-    res.json(jsonExpanded)
++    return appendBooks(req, res, bookIds([req.body?.id]))
+   }
+ 
+   /**
+@@ -315,57 +315,7 @@ class CollectionController {
+    * @param {Response} res
+    */
+   async addBatch(req, res) {
+-    // filter out invalid libraryItemIds
+-    const bookIdsToAdd = (req.body.books || []).filter((b) => !!b && typeof b == 'string')
+-    if (!bookIdsToAdd.length) {
+-      return res.status(400).send('Invalid request body')
+-    }
+-
+-    // Get library items associated with ids
+-    const libraryItems = await Database.libraryItemModel.findAll({
+-      attributes: ['id', 'mediaId', 'mediaType', 'libraryId'],
+-      where: {
+-        id: bookIdsToAdd,
+-        libraryId: req.collection.libraryId,
+-        mediaType: 'book'
+-      }
+-    })
+-    if (!libraryItems.length) {
+-      return res.status(400).send('Invalid request body. No valid books')
+-    }
+-
+-    // Get collection books already in collection
+-    /** @type {import('../models/CollectionBook')[]} */
+-    const collectionBooks = await req.collection.getCollectionBooks()
+-
+-    let order = collectionBooks.length + 1
+-    const collectionBooksToAdd = []
+-    let hasUpdated = false
+-
+-    // Check and set new collection books to add
+-    for (const libraryItem of libraryItems) {
+-      if (!collectionBooks.some((cb) => cb.bookId === libraryItem.mediaId)) {
+-        collectionBooksToAdd.push({
+-          collectionId: req.collection.id,
+-          bookId: libraryItem.mediaId,
+-          order: order++
+-        })
+-        hasUpdated = true
+-      } else {
+-        Logger.warn(`[CollectionController] addBatch: Library item ${libraryItem.id} already in collection`)
+-      }
+-    }
+-
+-    let jsonExpanded = null
+-    if (hasUpdated) {
+-      await Database.collectionBookModel.bulkCreate(collectionBooksToAdd)
+-
+-      jsonExpanded = await req.collection.getOldJsonExpanded(req.user)
+-      if (jsonExpanded) SocketAuthority.clientEmitter(req.user.id, 'collection_updated', jsonExpanded)
+-    } else {
+-      jsonExpanded = await req.collection.getOldJsonExpanded(req.user)
+-    }
+-    res.json(jsonExpanded)
++    return appendBooks(req, res, bookIds(req.body?.books))
+   }
+ 
+   /**
+diff --git a/server/controllers/MiscController.js b/server/controllers/MiscController.js
+index 2b98eae..e736810 100644
+--- a/server/controllers/MiscController.js
++++ b/server/controllers/MiscController.js
+@@ -1,7 +1,9 @@
+ const Sequelize = require('sequelize')
+ const Path = require('path')
++const { execFile } = require('node:child_process')
+ const { constants } = require('node:fs')
+ const { copyFile, lstat, mkdtemp, rename, rm } = require('node:fs/promises')
++const { promisify } = require('node:util')
+ const { inspectLibraryPath, inspectStoredPath, isPathSegment, relativeLibraryPath } = require('../utils/dopameLibraryPaths')
+ const { Request, Response } = require('express')
+ const fs = require('../libs/fsExtra')
+@@ -19,6 +21,7 @@ const { sanitize } = require('../utils/htmlSanitizer')
+ 
+ const TaskManager = require('../managers/TaskManager')
+ const adminStats = require('../utils/queries/adminStats')
++const probeFile = promisify(execFile)
+ 
+ /**
+  * @typedef RequestUserObject
+@@ -90,7 +93,17 @@ class MiscController {
+     try {
+       staging = await mkdtemp(Path.join(global.DopameTempRoot, 'book-'))
+       for (const [index, file] of files.entries()) {
+-        await copyFile(file.tempFilePath, Path.join(staging, names[index]), constants.COPYFILE_EXCL)
++        const stagedFile = Path.join(staging, names[index])
++        await copyFile(file.tempFilePath, stagedFile, constants.COPYFILE_EXCL)
++        if (Path.extname(stagedFile).toLowerCase() === '.mp3') {
++          const { stdout } = await probeFile(process.env.FFPROBE_PATH, [
++            '-v', 'error', '-protocol_whitelist', 'file', '-format_whitelist', 'mp3',
++            '-select_streams', 'a:0', '-show_entries', 'stream=codec_name',
++            '-of', 'default=noprint_wrappers=1:nokey=1', stagedFile
++          ], { timeout: 20_000, maxBuffer: 16_384 }).catch(() => ({ stdout: '' }))
++          if (stdout.trim() !== 'mp3') return res.sendStatus(422)
++        }
++        if (res.destroyed) return
+       }
+       if (!await inspectStoredPath(parent)) return res.sendStatus(400)
+       const existing = await lstat(destination).catch((error) => {
+@@ -98,6 +111,7 @@ class MiscController {
+         return null
+       })
+       if (existing) return res.sendStatus(409)
++      if (res.destroyed) return
+       await rename(staging, destination)
+       res.sendStatus(200)
+     } catch (error) {
+diff --git a/server/libs/expressFileupload/processMultipart.js b/server/libs/expressFileupload/processMultipart.js
+index 317194e..f326455 100644
+--- a/server/libs/expressFileupload/processMultipart.js
++++ b/server/libs/expressFileupload/processMultipart.js
+@@ -27,28 +27,42 @@ const waitFlushProperty = Symbol('wait flush property symbol');
+ module.exports = (options, req, res, next) => {
+   req.files = null;
+   const pendingCleanups = [];
++  let cleanupCompletion;
+   const runPendingCleanups = () => {
+-    while (pendingCleanups.length) {
+-      const cleanupFn = pendingCleanups.pop();
+-      try {
+-        cleanupFn();
+-      } catch (err) {
+-        debugLog(options, `Temp file cleanup failed: ${err}`);
+-      }
+-    }
++    cleanupCompletion ??= Promise.allSettled(pendingCleanups.splice(0).map(cleanup => Promise.resolve().then(cleanup)));
++    return cleanupCompletion;
+   };
+   res.once('close', runPendingCleanups);
+ 
+   // Build busboy options and init busboy instance.
+   const busboyOptions = buildOptions(options, { headers: req.headers });
+   const busboy = Busboy(busboyOptions);
++  let failed = false;
+ 
+   // Close connection with specified reason and http code, default: 400 Bad Request.
+   const closeConnection = (code, reason) => {
++    if (failed) return;
++    failed = true;
+     req.unpipe(busboy);
+-    res.writeHead(code || 400, { Connection: 'close' });
+-    res.end(reason || 'Bad Request');
++    req.resume();
++    void runPendingCleanups().then(() => {
++      if (req.aborted || res.destroyed) return;
++      res.writeHead(code || 400, { Connection: 'close' });
++      res.end(reason || 'Bad Request');
++    });
+   };
++  req.once('aborted', () => closeConnection(400));
++
++  if (options.maxRequestBytes) {
++    let receivedBytes = 0;
++    req.on('data', chunk => {
++      receivedBytes += chunk.length;
++      if (receivedBytes > options.maxRequestBytes) closeConnection(413, options.responseOnLimit);
++    });
++  }
++  for (const event of ['filesLimit', 'fieldsLimit', 'partsLimit']) {
++    busboy.on(event, () => closeConnection(413, options.responseOnLimit));
++  }
+ 
+   // Express proxies sometimes attach multipart data to a buffer
+   if (req.body instanceof Buffer) {
+@@ -59,6 +73,10 @@ module.exports = (options, req, res, next) => {
+ 
+   // Build req.files fields
+   busboy.on('file', (field, file, info) => {
++    if (failed) {
++      file.resume();
++      return;
++    }
+     // Parse file name(cutting huge names, decoding, etc..).
+     const { filename: name, encoding, mimeType: mime } = info;
+     const filename = parseFileName(options, name);
+@@ -74,14 +92,13 @@ module.exports = (options, req, res, next) => {
+     } = options.useTempFiles
+         ? tempFileHandler(options, field, filename) // Upload into temporary file.
+         : memHandler(options, field, filename);     // Upload into RAM.
+-    pendingCleanups.push(cleanup);
+-
+     const writePromise = options.useTempFiles
+       ? getWritePromise().catch(err => {
++        if (failed) return;
++        failed = true;
+         req.unpipe(busboy);
+         req.resume();
+-        cleanup();
+-        next(err);
++        return runPendingCleanups().then(() => next(err));
+       }) : getWritePromise();
+ 
+     // Define upload timer.
+@@ -91,6 +108,10 @@ module.exports = (options, req, res, next) => {
+       // After destroy an error event will be emitted and file clean up will be done.
+       file.destroy(new Error(`Upload timeout ${field}->${filename}, bytes:${getFileSize()}`));
+     });
++    pendingCleanups.push(() => {
++      uploadTimer.clear();
++      return cleanup();
++    });
+ 
+     file.on('limit', () => {
+       debugLog(options, `Size limit reached for ${field}->${filename}, bytes:${getFileSize()}`);
+@@ -102,21 +123,22 @@ module.exports = (options, req, res, next) => {
+       if (options.abortOnLimit) {
+         debugLog(options, `Aborting upload because of size limit ${field}->${filename}.`);
+         !isFunc(options.limitHandler) ? closeConnection(413, options.responseOnLimit) : '';
+-        cleanup();
+       }
+     });
+ 
+     file.on('data', (data) => {
++      if (failed) return;
+       uploadTimer.set(); // Refresh upload timer each time new data chunk came.
+       dataHandler(data); // Handle new piece of data.
+     });
+ 
+     file.on('end', () => {
++      uploadTimer.clear();
++      if (failed) return;
+       const size = getFileSize();
+       // Debug logging for file upload ending.
+       debugLog(options, `Upload finished ${field}->${filename}, bytes:${size}`);
+       // Reset upload timer in case of end event.
+-      uploadTimer.clear();
+       // See https://github.com/richardgirges/express-fileupload/issues/191
+       // Do not add file instance to the req.files if original name and size are empty.
+       // Empty name and zero size indicates empty file field in the posted form.
+@@ -147,8 +169,7 @@ module.exports = (options, req, res, next) => {
+     file.on('error', (err) => {
+       uploadTimer.clear(); // Reset upload timer in case of errors.
+       debugLog(options, err);
+-      cleanup();
+-      next();
++      closeConnection(400);
+     });
+ 
+     // Debug logging for a new file upload.
+@@ -158,6 +179,7 @@ module.exports = (options, req, res, next) => {
+   });
+ 
+   busboy.on('finish', () => {
++    if (failed || res.destroyed) return;
+     debugLog(options, `Busboy finished parsing request.`);
+     if (options.parseNested) {
+       req.body = processNested(req.body);
+@@ -168,14 +190,14 @@ module.exports = (options, req, res, next) => {
+     Promise.all(req[waitFlushProperty])
+       .then(() => {
+         delete req[waitFlushProperty];
+-        next();
++        if (!failed && !res.destroyed) next();
+       });
+   });
+ 
+   busboy.on('error', (err) => {
++    if (failed) return;
+     debugLog(options, `Busboy error`);
+-    runPendingCleanups();
+-    next(err);
++    closeConnection(400);
+   });
+ 
+   req.pipe(busboy);
+diff --git a/server/libs/expressFileupload/tempFileHandler.js b/server/libs/expressFileupload/tempFileHandler.js
+index 473a621..3504a20 100644
+--- a/server/libs/expressFileupload/tempFileHandler.js
++++ b/server/libs/expressFileupload/tempFileHandler.js
+@@ -29,16 +29,17 @@ module.exports = (options, fieldname, filename) => {
+     });
+   });
+   // cleanup() can run from an error path and again on response close.
+-  let cleanedUp = false;
++  let cleanupPromise;
++  let streamClosed = false;
++  writeStream.once('close', () => { streamClosed = true; });
+ 
+   // Windows cannot unlink while the write stream still holds the file.
+   const closeWriteStream = () => new Promise((resolve) => {
+-    if (writeStream.destroyed || writeStream.closed) {
++    if (streamClosed || writeStream.closed) {
+       return resolve();
+     }
+     writeStream.once('close', resolve);
+-    writeStream.once('error', resolve);
+-    writeStream.end();
++    writeStream.destroy();
+   });
+ 
+   return {
+@@ -63,11 +64,10 @@ module.exports = (options, fieldname, filename) => {
+       return Buffer.concat([]);
+     },
+     cleanup: () => {
+-      if (cleanedUp) return Promise.resolve();
+-      cleanedUp = true;
++      if (cleanupPromise) return cleanupPromise;
+       completed = true;
+       debugLog(options, `Cleaning up temporary file ${tempFilePath}...`);
+-      return closeWriteStream().then(() => new Promise((resolve) => {
++      cleanupPromise = closeWriteStream().then(() => new Promise((resolve) => {
+         // ENOENT: handler already mv()'d the file; that is success.
+         deleteFile(tempFilePath, err => {
+           if (err && err.code !== 'ENOENT') {
+@@ -78,6 +78,7 @@ module.exports = (options, fieldname, filename) => {
+           resolve();
+         });
+       }));
++      return cleanupPromise;
+     },
+     getWritePromise: () => writePromise
+   };
+diff --git a/server/utils/fileUploadMiddleware.js b/server/utils/fileUploadMiddleware.js
+index 0135c37..4dd2ae1 100644
+--- a/server/utils/fileUploadMiddleware.js
++++ b/server/utils/fileUploadMiddleware.js
+@@ -2,6 +2,8 @@ const Path = require('path')
+ const fs = require('../libs/fsExtra')
+ const fileUpload = require('../libs/expressFileupload')
+ const Logger = require('../Logger')
++const audioUploadLimit = 512 * 1024 * 1024
++const mediaRequestLimit = 1024 * 1024 * 1024
+ 
+ /**
+  * Multipart parser for the three routes that read req.files.
+@@ -12,7 +14,17 @@ const Logger = require('../Logger')
+  * @param {import('express').NextFunction} next
+  */
+ function fileUploadParser(req, res, next) {
++  // Cap media uploads while streaming into the private temporary directory.
++  const mediaLimits = req.path === '/upload' ? {
++    limits: { fileSize: audioUploadLimit, files: 512, fields: 8, parts: 520 },
++    maxRequestBytes: mediaRequestLimit,
++    abortOnLimit: true
++  } : {}
++  if (mediaLimits.maxRequestBytes && Number(req.headers['content-length']) > mediaLimits.maxRequestBytes) {
++    return res.status(413).send('Media upload exceeds the size limit')
++  }
+   fileUpload({
++    ...mediaLimits,
+     defCharset: 'utf8',
+     defParamCharset: 'utf8',
+     useTempFiles: true,

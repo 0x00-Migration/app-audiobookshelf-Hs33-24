@@ -1,0 +1,98 @@
+{
+  "format": 1,
+  "target": "linux-x86_64",
+  "source": {
+    "ffmpeg": {
+      "release": "5.1.10",
+      "commit": "19feb712f5c1821d8a3fa1ad63c5bd2e3b9672eb",
+      "archive": "ffmpeg-5.1.10.tar.xz",
+      "url": "https://ffmpeg.org/releases/ffmpeg-5.1.10.tar.xz",
+      "signature": "https://ffmpeg.org/releases/ffmpeg-5.1.10.tar.xz.asc",
+      "releaseKeyFingerprint": "FCF986EA15E6E293A5644F10B4322F04D67658D8",
+      "license": "LGPL-2.1-or-later",
+      "size": 10040952,
+      "sha256": "392306d6fc45dab0e9e0ea55381e071842e83a2fb31d320aeda40477a7766293",
+      "patch": {
+        "file": "CVE-2026-38350.patch",
+        "upstreamCommit": "aca41d3d9327be4d6ab036f494b700118fcc04e1",
+        "size": 6657,
+        "sha256": "65d7a83b623064ef6a978ee59f37c4240d02d3c4f9496d2c079fc8820f9b15b5"
+      }
+    },
+    "zlib": {
+      "release": "1.4",
+      "archive": "zlib-1.4.tar.gz",
+      "url": "https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz",
+      "license": "Zlib",
+      "size": 1507140,
+      "sha256": "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584"
+    },
+    "zig": {
+      "release": "0.15.2",
+      "archive": "zig-0.15.2.tar.xz",
+      "url": "https://ziglang.org/download/0.15.2/zig-0.15.2.tar.xz",
+      "license": "MIT",
+      "linkedInputs": [
+        "lib/compiler_rt.zig",
+        "lib/compiler_rt",
+        "lib/libc/musl"
+      ],
+      "size": 21366268,
+      "sha256": "d9b30c7aa983fcff5eed2084d54ae83eaafe7ff3a84d8fb754d854165a6e521c",
+      "toolchain": {
+        "aarch64-macos": {
+          "url": "https://ziglang.org/download/0.15.2/zig-aarch64-macos-0.15.2.tar.xz",
+          "sha256": "3cc2bab367e185cdfb27501c4b30b1b0653c28d9f73df8dc91488e66ece5fa6b"
+        },
+        "x86_64-linux": {
+          "url": "https://ziglang.org/download/0.15.2/zig-x86_64-linux-0.15.2.tar.xz",
+          "sha256": "02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239"
+        }
+      }
+    }
+  },
+  "tools": {
+    "ffmpeg": {
+      "executable": {
+        "size": 2703496,
+        "sha256": "3127eb771a097b22f06b183a32ce51ce658c83ab1572f934f5e9b9f1672659fb"
+      },
+      "gzip": {
+        "size": 1141561,
+        "sha256": "60bcad3549913bd959e2b30a675e64860634b8dc3848a525a71cde491766eee6"
+      }
+    },
+    "ffprobe": {
+      "executable": {
+        "size": 2678792,
+        "sha256": "41c30233896aec8740a951c604166b0d12cc11e4dc7c176cba171926e89048f0"
+      },
+      "gzip": {
+        "size": 1119511,
+        "sha256": "cb472e00b6081c70bcb0d8fa4ee12c3e0bab5e49ad6a53d010f54bd095242671"
+      }
+    }
+  },
+  "notices": {
+    "NOTICE.txt": {
+      "size": 661,
+      "sha256": "cf871b815c26e00726a02e04f3c6cc4e44a860993e2826f77d0562d8491448d9"
+    },
+    "COPYING.LGPLv2.1": {
+      "size": 26517,
+      "sha256": "246041b6ecf9bc32d718a62c57877c78b5eb397b6467e74ed7ae2626ab189c30"
+    },
+    "zlib-LICENSE": {
+      "size": 1002,
+      "sha256": "e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2"
+    },
+    "musl-COPYRIGHT": {
+      "size": 6204,
+      "sha256": "f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af"
+    },
+    "zig-LICENSE": {
+      "size": 1080,
+      "sha256": "5c537d6853e005298a285d508cff9ac7192cea23576c840d485b2b586a7ff177"
+    }
+  }
+}

@@ -1,0 +1,8 @@
+Audiobookshelf for Dopame OS
+
+This work was modified for Dopame OS on 2026-12-03. It is based on
+Audiobookshelf v2.38.0 and is released under GNU GPL version 3. See LICENSE.
+
+The corresponding source and build instructions are available in
+https://github.com/0x00-Migration/app-audiobookshelf-Hs33-24
+at the commit identified by the GitHub Actions artifact name.

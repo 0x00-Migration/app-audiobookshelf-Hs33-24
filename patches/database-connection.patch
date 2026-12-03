@@ -1,0 +1,115 @@
+--- a/server/Database.js
++++ b/server/Database.js
+@@ -1,4 +1,6 @@
+ const Path = require('path')
++const { mkdtemp, rm } = require('node:fs/promises')
++const sqlite = require('./sqlite-compat.cjs')
+ const { Sequelize, Op } = require('sequelize')
+
+ const packageJson = require('../package.json')
+@@ -174,34 +176,67 @@
+    * @param {boolean} [force=false] Used for testing, drops & re-creates all tables
+    */
+   async init(force = false) {
+-    this.dbPath = Path.join(global.ConfigPath, 'absdatabase.sqlite')
++    if (this.initializing) return this.initializing
++    const dbPath = Path.join(global.ConfigPath, 'absdatabase.sqlite')
++    if (!force && this.sequelize && this.dbPath === dbPath) return
+
+-    // First check if this is a new database
+-    this.isNew = !(await this.checkHasDb()) || force
++    this.initializing = this.initialize(dbPath, force)
++    try {
++      await this.initializing
++    } finally {
++      this.initializing = null
++    }
++  }
+
+-    if (!(await this.connect())) {
+-      throw new Error('Database connection failed')
++  async initialize(dbPath, force) {
++    await this.disconnect()
++    this.dbPath = dbPath
++    const exists = await this.checkHasDb()
++    this.isNew = !exists || force
++
++    if (exists) {
++      const { databaseVersion, supportedVersion } = MigrationManager.inspect(dbPath, packageJson.version)
++      if (!force && databaseVersion !== supportedVersion) await this.upgradeDatabase()
+     }
+
+     try {
+-      const migrationManager = new MigrationManager(this.sequelize, this.isNew, global.ConfigPath)
++      if (!(await this.connect())) throw new Error('Database connection failed')
++
++      const migrationManager = new MigrationManager(this.sequelize, this.isNew)
+       await migrationManager.init(packageJson.version)
+-      await migrationManager.runMigrations()
++      await this.buildModels(force)
++      Logger.info(`[Database] Db initialized with models:`, Object.keys(this.sequelize.models).join(', '))
++      await this.addTriggers()
++      await this.loadData()
++      await this.sequelize.query('ANALYZE')
+     } catch (error) {
+-      Logger.error(`[Database] Failed to run migrations`, error)
+-      throw new Error('Database migration failed')
++      await this.disconnect()
++      throw error
+     }
++  }
+
+-    await this.buildModels(force)
+-    Logger.info(`[Database] Db initialized with models:`, Object.keys(this.sequelize.models).join(', '))
+-
+-    await this.addTriggers()
+-
+-    await this.loadData()
+-
+-    Logger.info(`[Database] running ANALYZE`)
+-    await this.sequelize.query('ANALYZE')
+-    Logger.info(`[Database] ANALYZE completed`)
++  async upgradeDatabase() {
++    const sourcePath = this.dbPath
++    const directory = await mkdtemp(Path.join(Path.dirname(sourcePath), '.abs-migration-'))
++    const candidatePath = Path.join(directory, 'absdatabase.sqlite')
++    const candidate = new Database()
++    candidate.dbPath = candidatePath
++    try {
++      sqlite.snapshotDatabase(sourcePath, candidatePath)
++      if (!(await candidate.connect())) throw new Error('Migration database connection failed')
++      const migrationManager = new MigrationManager(candidate.sequelize, false)
++      await migrationManager.init(packageJson.version)
++      await migrationManager.runMigrations()
++      await candidate.buildModels()
++      await candidate.addTriggers()
++      await candidate.disconnect()
++      MigrationManager.inspect(candidatePath, packageJson.version, { checkIntegrity: true })
++      sqlite.replaceDatabaseFile(candidatePath, sourcePath)
++    } catch (error) {
++      await candidate.disconnect()
++      throw new Error(`Database upgrade failed. The original database and staging directory were preserved at ${directory}`, { cause: error })
++    }
++    await rm(directory, { recursive: true, force: true })
+   }
+
+   /**
+@@ -226,6 +261,7 @@
+
+     this.sequelize = new Sequelize({
+       dialect: 'sqlite',
++      dialectModule: sqlite,
+       storage: this.dbPath,
+       logging: logging,
+       benchmark: benchmark,
+@@ -302,8 +338,10 @@
+    * Disconnect from db
+    */
+   async disconnect() {
++    if (!this.sequelize) return
+     Logger.info(`[Database] Disconnecting sqlite db`)
+     await this.sequelize.close()
++    this.sequelize = null
+   }
+
+   /**

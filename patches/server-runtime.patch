@@ -1,0 +1,240 @@
+--- a/server/Server.js
++++ b/server/Server.js
+@@ -4,2 +3,0 @@
+-const http = require('http')
+-const util = require('util')
+@@ -13 +10,0 @@
+-const is = require('./libs/requestIp/isJs')
+@@ -49,28 +45,0 @@
+-/**
+- * Normalize to '' (root) or '/segment' with no trailing slash.
+- * Matches audiobookshelf-client-react `src/lib/basePath.ts`.
+- * @param {string|null|undefined} basePath
+- * @returns {string}
+- */
+-function normalizeBasePath(basePath) {
+-  if (!basePath) return ''
+-
+-  const trimmed = basePath.trim()
+-  if (!trimmed || trimmed === '/') return ''
+-
+-  const withLeadingSlash = trimmed.startsWith('/') ? trimmed : `/${trimmed}`
+-  return withLeadingSlash.endsWith('/') ? withLeadingSlash.slice(0, -1) : withLeadingSlash
+-}
+-
+-/**
+- * `next()` for a custom server is a NextCustomServer wrapper. After prepare(),
+- * `.server` is another NextServer wrapper; the Node server with `nextConfig` is
+- * one more `.server` down. Older react clients have no basePath and must keep
+- * Express-stripped URLs.
+- */
+-function getPreparedNextBasePath(nextApp) {
+-  const nodeServer = nextApp.server?.server
+-  const basePath = nodeServer?.nextConfig?.basePath
+-  return typeof basePath === 'string' ? basePath : ''
+-}
+-
+@@ -78,3 +47 @@
+-  constructor(SOURCE, PORT, HOST, CONFIG_PATH, METADATA_PATH, ROUTER_BASE_PATH) {
+-    this.Port = PORT
+-    this.Host = HOST
++  constructor(SOURCE, CONFIG_PATH, METADATA_PATH) {
+@@ -85 +52 @@
+-    global.RouterBasePath = normalizeBasePath(ROUTER_BASE_PATH)
++    global.RouterBasePath = ''
+@@ -227,11 +194,16 @@
+-    let sigintAlreadyReceived = false
+-    process.on('SIGINT', async () => {
+-      if (!sigintAlreadyReceived) {
+-        sigintAlreadyReceived = true
+-        Logger.info('SIGINT (Ctrl+C) received. Shutting down...')
+-        await this.stop()
+-        Logger.info('Server stopped. Exiting.')
+-      } else {
+-        Logger.info('SIGINT (Ctrl+C) received again. Exiting immediately.')
+-      }
+-      process.exit(0)
++    let stopping = false
++    const shutdown = async () => {
++      if (stopping) return
++      stopping = true
++      try {
++        if (this.server?.listening) await this.stop()
++        if (Database.sequelize) await Database.sequelize.close()
++        process.exit(0)
++      } catch {
++        process.exit(1)
++      }
++    }
++    process.on('SIGINT', shutdown)
++    process.on('SIGTERM', shutdown)
++    process.on('uncaughtExceptionMonitor', () => {
++      Logger.error('[Server] Uncaught exception')
+@@ -239,12 +211,2 @@
+-
+-    /**
+-     * @see https://nodejs.org/api/process.html#event-uncaughtexceptionmonitor
+-     */
+-    process.on('uncaughtExceptionMonitor', async (error, origin) => {
+-      await Logger.fatal(`[Server] Uncaught exception origin: ${origin}, error:`, util.format('%O', error))
+-    })
+-    /**
+-     * @see https://nodejs.org/api/process.html#event-unhandledrejection
+-     */
+-    process.on('unhandledRejection', async (reason, promise) => {
+-      await Logger.fatal('[Server] Unhandled rejection:', reason, '\npromise:', util.format('%O', promise))
++    process.on('unhandledRejection', async () => {
++      await Logger.fatal('[Server] Unhandled rejection')
+@@ -255 +217,2 @@
+-  async start() {
++  async start(server, clientRouter) {
++    this.server = server
+@@ -338,2 +300,0 @@
+-    this.server = http.createServer(app)
+-
+@@ -349,3 +309,0 @@
+-    // Static folder
+-    router.use(express.static(Path.join(global.appRoot, 'static')))
+-
+@@ -368,4 +326,6 @@
+-    router.post('/init', (req, res) => {
+-      if (Database.hasRootUser) {
+-        Logger.error(`[Server] attempt to init server when server already has a root user`)
+-        return res.sendStatus(500)
++    let initializing = false
++    router.post('/init', async (req, res) => {
++      if (Database.hasRootUser || initializing) return res.sendStatus(409)
++      const { username, password } = req.body?.newRoot || {}
++      if (typeof username !== 'string' || !username.trim() || typeof password !== 'string' || !password.trim()) {
++        return res.sendStatus(400)
+@@ -373 +333,9 @@
+-      this.initializeServer(req, res)
++      initializing = true
++      try {
++        await this.initializeServer(req, res)
++      } catch {
++        Logger.error('[Server] Could not initialize the administrator')
++        res.sendStatus(500)
++      } finally {
++        initializing = false
++      }
+@@ -387,2 +355,2 @@
+-        payload.ConfigPath = global.ConfigPath
+-        payload.MetadataPath = global.MetadataPath
++        payload.ConfigPath = 'config'
++        payload.MetadataPath = 'metadata'
+@@ -398,5 +366 @@
+-    const ReactClientPath = process.env.REACT_CLIENT_PATH
+-    if (!ReactClientPath) {
+-      // Static path to generated nuxt
+-      const distPath = Path.join(global.appRoot, '/client/dist')
+-      router.use(express.static(distPath))
++    router.use(clientRouter)
+@@ -404,69 +367,0 @@
+-      // Client dynamic routes
+-      const dynamicRoutes = [
+-        '/item/:id',
+-        '/author/:id',
+-        '/audiobook/:id/chapters',
+-        '/audiobook/:id/edit',
+-        '/audiobook/:id/manage',
+-        '/library/:library',
+-        '/library/:library/search',
+-        '/library/:library/bookshelf/:id?',
+-        '/library/:library/authors',
+-        '/library/:library/narrators',
+-        '/library/:library/stats',
+-        '/library/:library/series/:id?',
+-        '/library/:library/podcast/search',
+-        '/library/:library/podcast/latest',
+-        '/library/:library/podcast/download-queue',
+-        '/config/users/:id',
+-        '/config/users/:id/sessions',
+-        '/config/item-metadata-utils/:id',
+-        '/collection/:id',
+-        '/playlist/:id',
+-        '/share/:slug'
+-      ]
+-      dynamicRoutes.forEach((route) => router.get(route, (req, res) => res.sendFile(Path.join(distPath, 'index.html'))))
+-    } else {
+-      // This is for using the experimental Next.js client
+-      Logger.info(`Using React client at ${ReactClientPath}`)
+-      const nextPath = Path.join(ReactClientPath, 'node_modules/next')
+-      const next = require(nextPath)
+-      const nextApp = next({ dev: Logger.isDev, dir: ReactClientPath })
+-      const handle = nextApp.getRequestHandler()
+-      await nextApp.prepare()
+-      const nextBasePath = getPreparedNextBasePath(nextApp)
+-      if (nextBasePath) {
+-        Logger.info(`[Server] Next client basePath is "${nextBasePath}"`)
+-      } else {
+-        Logger.info(`[Server] Next client has no basePath; leaving Express-stripped URLs as-is`)
+-      }
+-      router.all('*', (req, res) => {
+-        // Next is configured with the same base path as this router, but Express strips the mount
+-        // prefix from req.url, so put it back. The bare mount path is passed through without a
+-        // trailing slash, which Next would otherwise redirect away from on every request.
+-        // Skip when Next has no basePath (older client on master).
+-        if (nextBasePath && req.baseUrl) {
+-          const queryIndex = req.url.indexOf('?')
+-          const pathname = queryIndex === -1 ? req.url : req.url.slice(0, queryIndex)
+-          const search = queryIndex === -1 ? '' : req.url.slice(queryIndex)
+-          req.url = `${req.baseUrl}${pathname === '/' ? '' : pathname}${search}`
+-        }
+-        handle(req, res)
+-      })
+-    }
+-
+-    const unixSocketPrefix = 'unix/'
+-    if (this.Host?.startsWith(unixSocketPrefix)) {
+-      const sockPath = this.Host.slice(unixSocketPrefix.length)
+-      this.server.listen(sockPath, async () => {
+-        await fs.chmod(sockPath, 0o666)
+-        Logger.info(`Listening on unix socket ${sockPath}`)
+-      })
+-    } else {
+-      this.server.listen(this.Port, this.Host, () => {
+-        if (this.Host) Logger.info(`Listening on http://${is.ipv6(this.Host) ? `[${this.Host}]` : this.Host}:${this.Port}`)
+-        else Logger.info(`Listening on port :${this.Port}`)
+-      })
+-    }
+-
+-    // Start listening for socket connections
+@@ -473,0 +369,2 @@
++    Logger.info('[Server] Audiobookshelf service started')
++    return app
+--- a/server/controllers/AuthorController.js
++++ b/server/controllers/AuthorController.js
+@@ -13 +13 @@
+-const { reqSupportsWebp, isValidASIN, clampPositiveInt } = require('../utils/index')
++const { isValidASIN, clampPositiveInt } = require('../utils/index')
+@@ -414 +414 @@
+-      format: format || (reqSupportsWebp(req) ? 'webp' : 'jpeg'),
++      format,
+--- a/server/libs/archiver/archiverUtils/lazystream/readable-stream/lib/_stream_readable.js
++++ b/server/libs/archiver/archiverUtils/lazystream/readable-stream/lib/_stream_readable.js
+@@ -176 +176 @@
+-    if (!StringDecoder) StringDecoder = require('string_decoder/').StringDecoder;
++    if (!StringDecoder) StringDecoder = require('node:string_decoder').StringDecoder;
+@@ -332 +332 @@
+-  if (!StringDecoder) StringDecoder = require('string_decoder/').StringDecoder;
++  if (!StringDecoder) StringDecoder = require('node:string_decoder').StringDecoder;
+--- a/server/libs/libarchive/wasm-module.js
++++ b/server/libs/libarchive/wasm-module.js
+@@ -225 +225 @@
+-    const wasmFilepath = Path.join(__dirname, `../../../client/dist/libarchive/wasm-gen/${path}`)
++    const wasmFilepath = Path.join(global.DopameWebRoot, 'libarchive', 'wasm-gen', Path.basename(path))
+--- a/server/managers/CacheManager.js
++++ b/server/managers/CacheManager.js
+@@ -44 +44 @@
+-    const format = options.format || 'webp'
++    const format = options.format === 'webp' ? 'jpeg' : options.format || 'jpeg'
+@@ -48 +48 @@
+-    if (!['webp', 'jpeg', 'png'].includes(format) || !isUUID(libraryItemId) || !isValidCacheDimension(width) || (height !== null && !isValidCacheDimension(height))) {
++    if (!['jpeg', 'png'].includes(format) || !isUUID(libraryItemId) || !isValidCacheDimension(width) || (height !== null && !isValidCacheDimension(height))) {
+@@ -156 +156 @@
+-    const format = options.format || 'webp'
++    const format = options.format === 'webp' ? 'jpeg' : options.format || 'jpeg'
+@@ -160 +160 @@
+-    if (!['webp', 'jpeg', 'png'].includes(format) || !isUUID(authorId) || !isValidCacheDimension(width) || (height !== null && !isValidCacheDimension(height))) {
++    if (!['jpeg', 'png'].includes(format) || !isUUID(authorId) || !isValidCacheDimension(width) || (height !== null && !isValidCacheDimension(height))) {

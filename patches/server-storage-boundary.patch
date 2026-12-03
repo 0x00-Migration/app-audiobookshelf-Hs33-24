@@ -1,0 +1,352 @@
+--- a/server/Watcher.js
++++ b/server/Watcher.js
+@@ -23,0 +24 @@
++    this.pendingLibraryWatchers = new Map()
+@@ -54,11 +55 @@
+-  async buildLibraryWatcher(library) {
+-    const folderPaths = []
+-    for (const folder of library.libraryFolders) {
+-      const path = await inspectStoredPath(folder.path)
+-      if (path) folderPaths.push(path)
+-    }
+-    if (!folderPaths.length) return
+-    if (this.libraryWatchers.find((w) => w.id === library.id)) {
+-      Logger.warn('[Watcher] Already watching library', library.name)
+-      return
+-    }
++  buildLibraryWatcher(library, libraryFolders, folderPaths) {
+@@ -104 +95 @@
+-      libraryFolders: library.libraryFolders,
++      libraryFolders,
+@@ -115,5 +106 @@
+-    libraries.forEach((lib) => {
+-      if (!lib.settings.disableWatcher) {
+-        this.buildLibraryWatcher(lib)
+-      }
+-    })
++    return Promise.all(libraries.map((library) => this.addLibrary(library)))
+@@ -126 +113 @@
+-  addLibrary(library) {
++  async addLibrary(library) {
+@@ -128 +115,31 @@
+-    this.buildLibraryWatcher(library)
++
++    const { id } = library
++    const request = Symbol()
++    this.pendingLibraryWatchers.set(id, request)
++    try {
++      const folderPaths = []
++      const libraryFolders = []
++      for (const folder of library.libraryFolders) {
++        const path = await inspectStoredPath(folder.path)
++        if (path) {
++          libraryFolders.push(folder)
++          folderPaths.push(path)
++        }
++      }
++      // A later update, removal or shutdown supersedes this validation.
++      if (this.pendingLibraryWatchers.get(id) !== request) return
++
++      const current = this.libraryWatchers.find((watcher) => watcher.id === id)
++      if (current && folderPaths.length === current.paths.length && folderPaths.every((path) => current.paths.includes(path))) {
++        current.name = library.name
++        current.libraryFolders = libraryFolders
++        return
++      }
++
++      this.closeLibraryWatcher(id)
++      if (folderPaths.length) this.buildLibraryWatcher(library, libraryFolders, folderPaths)
++    } catch {
++      Logger.error('[Watcher] Could not initialize a library watcher')
++    } finally {
++      if (this.pendingLibraryWatchers.get(id) === request) this.pendingLibraryWatchers.delete(id)
++    }
+@@ -136,30 +153,5 @@
+-    if (this.disabled) return
+-
+-    const libwatcher = this.libraryWatchers.find((lib) => lib.id === library.id)
+-    if (libwatcher) {
+-      // Library watcher was disabled
+-      if (library.settings.disableWatcher) {
+-        Logger.info(`[Watcher] updateLibrary: Library "${library.name}" watcher disabled`)
+-        libwatcher.watcher.close()
+-        this.libraryWatchers = this.libraryWatchers.filter((lw) => lw.id !== libwatcher.id)
+-        return
+-      }
+-
+-      libwatcher.name = library.name
+-
+-      // If any folder paths were added or removed then re-init watcher
+-      const folderPaths = library.libraryFolders.map((f) => f.path)
+-      const pathsToAdd = folderPaths.filter((path) => !libwatcher.paths.includes(path))
+-      const pathsRemoved = libwatcher.paths.filter((path) => !folderPaths.includes(path))
+-      if (pathsToAdd.length || pathsRemoved.length) {
+-        Logger.info(`[Watcher] Re-Initializing watcher for "${library.name}".`)
+-
+-        libwatcher.watcher.close()
+-        this.libraryWatchers = this.libraryWatchers.filter((lw) => lw.id !== libwatcher.id)
+-        this.buildLibraryWatcher(library)
+-      }
+-    } else if (!library.settings.disableWatcher) {
+-      // Library watcher was enabled
+-      Logger.info(`[Watcher] updateLibrary: Library "${library.name}" watcher enabled - initializing`)
+-      this.buildLibraryWatcher(library)
+-    }
++    if (library.settings.disableWatcher) {
++      this.removeLibrary(library)
++      return
++    }
++    return this.addLibrary(library)
+@@ -173,9 +165,9 @@
+-    if (this.disabled) return
+-    var libwatcher = this.libraryWatchers.find((lib) => lib.id === library.id)
+-    if (libwatcher) {
+-      Logger.info(`[Watcher] Removed watcher for "${library.name}"`)
+-      libwatcher.watcher.close()
+-      this.libraryWatchers = this.libraryWatchers.filter((lib) => lib.id !== library.id)
+-    } else {
+-      Logger.error(`[Watcher] Library watcher not found for "${library.name}"`)
+-    }
++    this.pendingLibraryWatchers.delete(library.id)
++    this.closeLibraryWatcher(library.id)
++  }
++
++  closeLibraryWatcher(id) {
++    const index = this.libraryWatchers.findIndex((watcher) => watcher.id === id)
++    if (index === -1) return
++    const [entry] = this.libraryWatchers.splice(index, 1)
++    entry.watcher.close()
+@@ -185 +177,3 @@
+-    return this.libraryWatchers.map((lib) => lib.watcher.close())
++    this.disabled = true
++    this.pendingLibraryWatchers.clear()
++    return this.libraryWatchers.splice(0).map((lib) => lib.watcher.close())
+--- a/server/controllers/AuthorController.js
++++ b/server/controllers/AuthorController.js
+@@ -3 +3 @@
+-const fs = require('../libs/fsExtra')
++const { inspectAuthorImagePath } = require('../utils/dopameLibraryPaths')
+@@ -314,7 +314,5 @@
+-    if (!req.author.imagePath) {
+-      Logger.error(`[AuthorController] Author "${req.author.imagePath}" has no imagePath set`)
+-      return res.status(400).send('Author has no image path set')
+-    }
+-    Logger.info(`[AuthorController] Removing image for author "${req.author.name}" at "${req.author.imagePath}"`)
+-    await CacheManager.purgeImageCache(req.author.id) // Purge cache
+-    await CoverManager.removeFile(req.author.imagePath)
++    if (!req.author.imagePath) return res.status(400).send('Author has no image path set')
++
++    const imagePath = await inspectAuthorImagePath(req.author.imagePath)
++    await CacheManager.purgeImageCache(req.author.id)
++    if (imagePath) await CoverManager.removeFile(imagePath)
+@@ -396,16 +394,4 @@
+-    const authorId = req.params.id
+-
+-    if (raw) {
+-      const author = await Database.authorModel.findByPk(authorId)
+-      if (!author) {
+-        Logger.warn(`[AuthorController] Author "${authorId}" not found`)
+-        return res.sendStatus(404)
+-      }
+-
+-      if (!author.imagePath || !(await fs.pathExists(author.imagePath))) {
+-        Logger.warn(`[AuthorController] Author "${author.name}" has invalid imagePath: ${author.imagePath}`)
+-        return res.sendStatus(404)
+-      }
+-
+-      return res.sendFile(author.imagePath)
+-    }
++    const author = await Database.authorModel.findByPk(req.params.id)
++    const imagePath = await inspectAuthorImagePath(author?.imagePath)
++    if (!imagePath) return res.sendStatus(404)
++    if (raw) return res.sendFile(imagePath)
+@@ -418 +404 @@
+-    return CacheManager.handleAuthorCache(res, authorId, options)
++    return CacheManager.handleAuthorCache(res, author.id, imagePath, options)
+--- a/server/controllers/LibraryController.js
++++ b/server/controllers/LibraryController.js
+@@ -1442 +1442 @@
+-      Logger.error(`[LibraryController] Download failed for items "${filename}" at ${pathObjects.map((po) => po.path).join(', ')}`, error)
++      if (error.code !== 'ENOENT') Logger.error('[LibraryController] Could not archive library items')
+--- a/server/controllers/LibraryItemController.js
++++ b/server/controllers/LibraryItemController.js
+@@ -1123,9 +1123,2 @@
+-    const ebookFilePath = ebookFile.metadata.path
+-
+-    Logger.info(`[LibraryItemController] User "${req.user.username}" requested download for item "${req.libraryItem.media.title}" ebook at "${ebookFilePath}"`)
+-
+-    if (global.XAccel) {
+-      const encodedURI = encodeUriPath(global.XAccel + ebookFilePath)
+-      Logger.debug(`Use X-Accel to serve static file ${encodedURI}`)
+-      return res.status(204).header({ 'X-Accel-Redirect': encodedURI }).send()
+-    }
++    const ebookFilePath = await inspectStoredPath(ebookFile.metadata?.path, 'file')
++    if (!ebookFilePath) return res.sendStatus(404)
+@@ -1135 +1127,0 @@
+-      Logger.info(`[LibraryItemController] Downloaded ebook file "${ebookFilePath}"`)
+@@ -1137 +1128,0 @@
+-      Logger.error(`[LibraryItemController] Failed to download ebook file "${ebookFilePath}"`, error)
+--- a/server/controllers/PodcastController.js
++++ b/server/controllers/PodcastController.js
+@@ -498,0 +499 @@
++    if (req.query.hard === '1') return res.sendStatus(403)
+@@ -500 +500,0 @@
+-    const hardDelete = req.query.hard === '1'
+@@ -511,13 +510,0 @@
+-
+-    if (hardDelete) {
+-      const audioFile = episode.audioFile
+-      // TODO: this will trigger the watcher. should maybe handle this gracefully
+-      await fs
+-        .remove(audioFile.metadata.path)
+-        .then(() => {
+-          Logger.info(`[PodcastController] Hard deleted episode file at "${audioFile.metadata.path}"`)
+-        })
+-        .catch((error) => {
+-          Logger.error(`[PodcastController] Failed to hard delete episode file at "${audioFile.metadata.path}"`, error)
+-        })
+-    }
+--- a/server/controllers/ShareController.js
++++ b/server/controllers/ShareController.js
+@@ -9 +9,2 @@
+-const { getAudioMimeTypeFromExtname, encodeUriPath } = require('../utils/fileUtils')
++const { getAudioMimeTypeFromExtname } = require('../utils/fileUtils')
++const { inspectStoredPath, inspectCoverPath } = require('../utils/dopameLibraryPaths')
+@@ -157,10 +158,2 @@
+-    const coverPath = playbackSession.coverPath
+-    if (!coverPath) {
+-      return res.status(404).send('Cover image not found')
+-    }
+-
+-    if (global.XAccel) {
+-      const encodedURI = encodeUriPath(global.XAccel + coverPath)
+-      Logger.debug(`Use X-Accel to serve static file ${encodedURI}`)
+-      return res.status(204).header({ 'X-Accel-Redirect': encodedURI }).send()
+-    }
++    const coverPath = await inspectCoverPath(playbackSession.coverPath)
++    if (!coverPath) return res.status(404).send('Cover image not found')
+@@ -198,10 +191,2 @@
+-    if (!audioTrack) {
+-      return res.status(404).send('Track not found')
+-    }
+-    const audioTrackPath = audioTrack.metadata.path
+-
+-    if (global.XAccel) {
+-      const encodedURI = encodeUriPath(global.XAccel + audioTrackPath)
+-      Logger.debug(`Use X-Accel to serve static file ${encodedURI}`)
+-      return res.status(204).header({ 'X-Accel-Redirect': encodedURI }).send()
+-    }
++    const audioTrackPath = await inspectStoredPath(audioTrack?.metadata?.path, 'file')
++    if (!audioTrackPath) return res.status(404).send('Track not found')
+@@ -252 +237,2 @@
+-    const itemPath = libraryItem.path
++    const itemPath = await inspectStoredPath(libraryItem.path, libraryItem.isFile ? 'file' : 'directory')
++    if (!itemPath) return res.sendStatus(404)
+@@ -254,2 +239,0 @@
+-
+-    Logger.info(`[ShareController] Requested download for book "${itemTitle}" at "${itemPath}"`)
+@@ -268,2 +251,0 @@
+-
+-      Logger.info(`[ShareController] Downloaded item "${itemTitle}" at "${itemPath}"`)
+@@ -271,2 +253,2 @@
+-      Logger.error(`[ShareController] Download failed for item "${itemTitle}" at "${itemPath}"`, error)
+-      res.status(500).send('Failed to download the item')
++      if (error.code !== 'ENOENT') Logger.error('[ShareController] Could not download the shared item')
++      zipHelpers.handleDownloadError(error, res)
+--- a/server/managers/CacheManager.js
++++ b/server/managers/CacheManager.js
+@@ -7,0 +8 @@
++const { inspectLibraryPath } = require('../utils/dopameLibraryPaths')
+@@ -97,2 +98,3 @@
+-  purgeImageCache(entityId) {
+-    return this.purgeEntityCache(entityId, this.ImageCachePath)
++  async purgeImageCache(entityId) {
++    const imageCacheDirectory = await inspectLibraryPath('cache/images', 'directory', global.MetadataPath)
++    return this.purgeEntityCache(entityId, imageCacheDirectory)
+@@ -151,0 +154 @@
++   * @param {String} imagePath - Validated author image file
+@@ -155 +158 @@
+-  async handleAuthorCache(res, authorId, options = {}) {
++  async handleAuthorCache(res, authorId, imagePath, options = {}) {
+@@ -165 +168,6 @@
+-    var cachePath = Path.join(this.ImageCachePath, `${authorId}_${width}${height ? `x${height}` : ''}`) + '.' + format
++    if (!await inspectLibraryPath('cache/images', 'create-directory', global.MetadataPath)) return res.sendStatus(404)
++
++    const cacheName = `${authorId}_${width}${height ? `x${height}` : ''}.${format}`
++    const relativeCachePath = `cache/images/${cacheName}`
++    const cachePath = await inspectLibraryPath(relativeCachePath, 'existing-or-missing', global.MetadataPath)
++    if (!cachePath) return res.sendStatus(404)
+@@ -169 +177,3 @@
+-      const r = fs.createReadStream(cachePath)
++      const cachedImage = await inspectLibraryPath(relativeCachePath, 'file', global.MetadataPath)
++      if (!cachedImage) return res.sendStatus(404)
++      const r = fs.createReadStream(cachedImage)
+@@ -180,6 +190 @@
+-    const author = await Database.authorModel.findByPk(authorId)
+-    if (!author || !author.imagePath || !(await fs.pathExists(author.imagePath))) {
+-      return res.sendStatus(404)
+-    }
+-
+-    let writtenFile = await resizeImage(author.imagePath, cachePath, width, height)
++    const writtenFile = await resizeImage(imagePath, cachePath, width, height)
+--- a/server/utils/dopameLibraryPaths.js
++++ b/server/utils/dopameLibraryPaths.js
+@@ -56,3 +56,4 @@
+-async function inspectCoverPath(path) {
+-  return await inspectStoredPath(path, 'file') ||
+-    inspectLibraryPath(relativeLibraryPath(path, global.MetadataPath), 'file', global.MetadataPath)
++function inspectMetadataImage(path, subdirectory) {
++  const relative = relativeLibraryPath(path, global.MetadataPath)
++  if (!relative?.startsWith(`${subdirectory}/`)) return null
++  return inspectLibraryPath(relative, 'file', global.MetadataPath)
+@@ -61 +62,9 @@
+-module.exports = { isPathSegment, relativeLibraryPath, inspectLibraryPath, inspectStoredPath, inspectCoverPath }
++async function inspectCoverPath(path) {
++  return await inspectStoredPath(path, 'file') || inspectMetadataImage(path, 'items')
++}
++
++function inspectAuthorImagePath(path) {
++  return inspectMetadataImage(path, 'authors')
++}
++
++module.exports = { isPathSegment, relativeLibraryPath, inspectLibraryPath, inspectStoredPath, inspectCoverPath, inspectAuthorImagePath }
+--- a/server/utils/zipHelpers.js
++++ b/server/utils/zipHelpers.js
+@@ -4,0 +5 @@
++const { inspectStoredPath, isPathSegment } = require('./dopameLibraryPaths')
+@@ -6 +7,14 @@
+-module.exports.zipDirectoryPipe = (path, filename, res) => {
++function libraryArchiveEntry(entry) {
++  if (!entry.name.split('/').every(isPathSegment)) return false
++  const { stats } = entry
++  return stats.isDirectory() || (stats.isFile() && stats.nlink === 1) ? entry : false
++}
++
++function missingArchiveItem() {
++  return Object.assign(new Error('Library archive item not found'), { code: 'ENOENT' })
++}
++
++module.exports.zipDirectoryPipe = async (path, filename, res) => {
++  const directory = await inspectStoredPath(path, 'directory')
++  if (!directory) throw missingArchiveItem()
++
+@@ -50 +64 @@
+-    archive.directory(path, false)
++    archive.directory(directory, false, libraryArchiveEntry)
+@@ -64 +78,4 @@
+-module.exports.zipDirectoriesPipe = (pathObjects, filename, res) => {
++module.exports.zipDirectoriesPipe = async (pathObjects, filename, res) => {
++  const safePaths = await Promise.all(pathObjects.map(({ path, isFile }) => inspectStoredPath(path, isFile ? 'file' : 'directory')))
++  if (safePaths.some((path) => !path)) throw missingArchiveItem()
++
+@@ -109,4 +126,3 @@
+-    pathObjects.forEach((pathObject) => {
+-      if (!pathObject.isFile) {
+-        // Add the directory to the archive with its name as the root folder
+-        archive.directory(pathObject.path, Path.basename(pathObject.path))
++    safePaths.forEach((path, index) => {
++      if (pathObjects[index].isFile) {
++        archive.file(path, { name: Path.basename(path) })
+@@ -114 +130 @@
+-        archive.file(pathObject.path, { name: Path.basename(pathObject.path) })
++        archive.directory(path, Path.basename(path), libraryArchiveEntry)

@@ -1,0 +1,170 @@
+--- a/server/managers/BackupManager.js
++++ b/server/managers/BackupManager.js
+@@ -1,4 +1,7 @@
+-const sqlite3 = require('sqlite3')
++const { snapshotDatabase, replaceDatabaseFile } = require('../sqlite-compat.cjs')
++const MigrationManager = require('./MigrationManager')
++const { version: serverVersion } = require('../../package.json')
++const { mkdtemp, rm } = require('node:fs/promises')
+ const Path = require('path')
+ const Logger = require('../Logger')
+ const SocketAuthority = require('../SocketAuthority')
+@@ -198,72 +201,69 @@
+    * @param {import('express').Response} res
+    */
+   async requestApplyBackup(apiCacheManager, backup, res) {
+-    Logger.info(`[BackupManager] Applying backup at "${backup.fullPath}"`)
++    if (this.applyingBackup) return res.sendStatus(409)
++    this.applyingBackup = true
+
+-    const zip = new StreamZip.async({ file: backup.fullPath })
++    let zip
++    try {
++      Logger.info(`[BackupManager] Applying backup at "${backup.fullPath}"`)
++      zip = new StreamZip.async({ file: backup.fullPath })
++      const entries = await zip.entries()
++      if (!entries['absdatabase.sqlite']) {
++        return res.status(500).send('Invalid backup file. Does not include absdatabase.sqlite.')
++      }
++      await this.restoreSqliteDb(zip)
+
+-    const entries = await zip.entries()
++      // Extract /metadata/items and /metadata/authors folders
++      await fs.ensureDir(this.ItemsMetadataPath)
++      await zip.extract('metadata-items/', this.ItemsMetadataPath)
++      await fs.ensureDir(this.AuthorsMetadataPath)
++      await zip.extract('metadata-authors/', this.AuthorsMetadataPath)
+
+-    // Ensure backup has an absdatabase.sqlite file
+-    if (!Object.keys(entries).includes('absdatabase.sqlite')) {
+-      Logger.error(`[BackupManager] Cannot apply old backup ${backup.fullPath}`)
+-      await zip.close()
+-      return res.status(500).send('Invalid backup file. Does not include absdatabase.sqlite. This might be from an older Audiobookshelf server.')
++      await apiCacheManager.reset()
++      await CacheManager.purgeAll()
++      res.sendStatus(200)
++      SocketAuthority.emitter('backup_applied')
++    } catch (error) {
++      Logger.error(`[BackupManager] Could not apply backup: ${error.message}`)
++      return res.status(500).send('Invalid or unsupported backup')
++    } finally {
++      await zip?.close().catch(() => {})
++      this.applyingBackup = false
+     }
++  }
+
+-    await Database.disconnect()
+-
++  async restoreSqliteDb(zip) {
+     const dbPath = Path.join(global.ConfigPath, 'absdatabase.sqlite')
+-    const tempDbPath = Path.join(global.ConfigPath, 'absdatabase-temp.sqlite')
++    const directory = await mkdtemp(Path.join(global.ConfigPath, '.abs-restore-'))
++    const tempDbPath = Path.join(directory, 'absdatabase.sqlite')
+
+-    // Extract backup sqlite file to temporary path
+-    await zip.extract('absdatabase.sqlite', tempDbPath)
+-    Logger.info(`[BackupManager] Extracted backup sqlite db to temp path ${tempDbPath}`)
+-
+-    // Verify extract - Abandon backup if sqlite file did not extract
+-    if (!(await fs.pathExists(tempDbPath))) {
+-      Logger.error(`[BackupManager] Sqlite file not found after extract - abandon backup apply and reconnect db`)
+-      await zip.close()
+-      await Database.reconnect()
+-      return res.status(500).send('Failed to extract sqlite db from backup')
+-    }
+-
+-    // Attempt to remove existing db file
+     try {
+-      await fs.remove(dbPath)
++      await zip.extract('absdatabase.sqlite', tempDbPath)
++      MigrationManager.inspect(tempDbPath, serverVersion, { checkIntegrity: true })
++      await fs.chmod(tempDbPath, 0o600)
+     } catch (error) {
+-      // Abandon backup and remove extracted sqlite file if unable to remove existing db file
+-      Logger.error(`[BackupManager] Unable to overwrite existing db file - abandon backup apply and reconnect db`, error)
+-      await fs.remove(tempDbPath)
+-      await zip.close()
+-      await Database.reconnect()
+-      return res.status(500).send(`Failed to overwrite sqlite db: ${error?.message || 'Unknown Error'}`)
++      await rm(directory, { recursive: true, force: true })
++      throw error
+     }
+
+-    // Rename temp db
+-    await fs.move(tempDbPath, dbPath)
+-    Logger.info(`[BackupManager] Saved backup sqlite file at "${dbPath}"`)
+-
+-    // Extract /metadata/items and /metadata/authors folders
+-    await fs.ensureDir(this.ItemsMetadataPath)
+-    await zip.extract('metadata-items/', this.ItemsMetadataPath)
+-    await fs.ensureDir(this.AuthorsMetadataPath)
+-    await zip.extract('metadata-authors/', this.AuthorsMetadataPath)
+-    await zip.close()
+-
+-    // Reconnect db
+-    await Database.reconnect()
+-
+-    // Reset api cache, set hooks again
+-    await apiCacheManager.reset()
+-
+-    // Clear metadata cache
+-    await CacheManager.purgeAll()
+-
+-    res.sendStatus(200)
+-
+-    // Triggers browser refresh for all clients
+-    SocketAuthority.emitter('backup_applied')
++    try {
++      await Database.disconnect()
++      const originalSnapshot = snapshotDatabase(dbPath, Path.join(directory, 'previous.sqlite'))
++      replaceDatabaseFile(tempDbPath, dbPath)
++      try {
++        await Database.reconnect()
++      } catch (error) {
++        await Database.disconnect()
++        replaceDatabaseFile(originalSnapshot, dbPath)
++        await Database.reconnect()
++        throw error
++      }
++    } catch (error) {
++      await Database.reconnect()
++      throw new Error(`Could not restore the SQLite backup. Restore workspace preserved at ${directory}`, { cause: error })
++    }
++    await rm(directory, { recursive: true, force: true })
+   }
+
+   async loadBackups() {
+@@ -402,30 +402,12 @@
+   }
+
+   /**
+-   * @see https://github.com/TryGhost/node-sqlite3/pull/1116
+    * @param {Backup} backup
+    */
+-  backupSqliteDb(backup) {
+-    const db = new sqlite3.Database(Database.dbPath)
++  async backupSqliteDb(backup) {
++    if (typeof backup.id !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(backup.id)) throw new Error('Invalid backup identifier')
+     const dbFilePath = Path.join(global.ConfigPath, `absdatabase.${backup.id}.sqlite`)
+-    return new Promise(async (resolve, reject) => {
+-      const backup = db.backup(dbFilePath)
+-      backup.step(-1)
+-      backup.finish()
+-
+-      // Max time ~2 mins
+-      for (let i = 0; i < 240; i++) {
+-        if (backup.completed) {
+-          return resolve(dbFilePath)
+-        } else if (backup.failed) {
+-          return reject(backup.message || 'Unknown failure reason')
+-        }
+-        await new Promise((r) => setTimeout(r, 500))
+-      }
+-
+-      Logger.error(`[BackupManager] Backup sqlite timed out`)
+-      reject('Backup timed out')
+-    })
++    return snapshotDatabase(Database.dbPath, dbFilePath)
+   }
+
+   zipBackup(sqliteBackupPath, backup) {

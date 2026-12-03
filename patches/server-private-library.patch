@@ -1,0 +1,520 @@
+--- a/server/Watcher.js
++++ b/server/Watcher.js
+@@ -4,0 +5 @@
++const { inspectStoredPath } = require('./utils/dopameLibraryPaths')
+@@ -53 +54,7 @@
+-  buildLibraryWatcher(library) {
++  async buildLibraryWatcher(library) {
++    const folderPaths = []
++    for (const folder of library.libraryFolders) {
++      const path = await inspectStoredPath(folder.path)
++      if (path) folderPaths.push(path)
++    }
++    if (!folderPaths.length) return
+@@ -60 +66,0 @@
+-    const folderPaths = library.libraryFolders.map((f) => f.path)
+--- a/server/controllers/FileSystemController.js
++++ b/server/controllers/FileSystemController.js
+@@ -2,0 +3 @@
++const { inspectLibraryPath, relativeLibraryPath } = require('../utils/dopameLibraryPaths')
+@@ -30 +31 @@
+-    const relpath = req.query.path
++    const requested = req.query.path === undefined ? '.' : req.query.path
+@@ -31,0 +33,2 @@
++    const path = await inspectLibraryPath(requested)
++    if (!path) return res.status(400).send('Invalid library path')
+@@ -33,35 +36,4 @@
+-    // Validate path. Must be absolute
+-    if (relpath && (!Path.isAbsolute(relpath) || !(await fs.pathExists(relpath)))) {
+-      Logger.error(`[FileSystemController] Invalid path in query string "${relpath}"`)
+-      return res.status(400).send('Invalid "path" query string')
+-    }
+-    Logger.debug(`[FileSystemController] Getting file paths at ${relpath || 'root'} (${level})`)
+-
+-    let directories = []
+-
+-    // Windows returns drives first
+-    if (global.isWin) {
+-      if (relpath) {
+-        directories = await fileUtils.getDirectoriesInPath(relpath, level)
+-      } else {
+-        const drives = await fileUtils.getWindowsDrives().catch((error) => {
+-          Logger.error(`[FileSystemController] Failed to get windows drives`, error)
+-          return []
+-        })
+-        if (drives.length) {
+-          directories = drives.map((d) => {
+-            return {
+-              path: d,
+-              dirname: d,
+-              level: 0
+-            }
+-          })
+-        }
+-      }
+-    } else {
+-      directories = await fileUtils.getDirectoriesInPath(relpath || '/', level)
+-    }
+-
+-    // Exclude some dirs from this project to be cleaner in Docker
+-    const excludedDirs = ['node_modules', 'client', 'server', '.git', 'static', 'build', 'dist', 'metadata', 'config', 'sys', 'proc', '.devcontainer', '.nyc_output', '.github', '.vscode'].map((dirname) => {
+-      return fileUtils.filePathToPOSIX(Path.join(global.appRoot, dirname))
++    const list = await fileUtils.getDirectoriesInPath(path, level)
++    const directories = list.flatMap((dir) => {
++      const relative = relativeLibraryPath(dir.path)
++      return relative ? [{ ...dir, path: relative }] : []
+@@ -69,8 +41 @@
+-    directories = directories.filter((dir) => {
+-      return !excludedDirs.includes(dir.path)
+-    })
+-
+-    res.json({
+-      posix: !global.isWin,
+-      directories
+-    })
++    res.json({ posix: true, directories })
+@@ -92,2 +57 @@
+-    if (!directory?.length || typeof directory !== 'string' || !folderPath?.length || typeof folderPath !== 'string') {
+-      Logger.error(`[FileSystemController] Invalid request body: ${JSON.stringify(req.body)}`)
++    if (typeof directory !== 'string' || !directory.length || directory === '.' || typeof folderPath !== 'string') {
+@@ -98,0 +63,5 @@
++    const absoluteFolder = await inspectLibraryPath(folderPath)
++    if (!absoluteFolder) return res.status(400).send('Invalid library path')
++    const filepath = await inspectLibraryPath(folderPath === '.' ? directory : `${folderPath}/${directory}`, 'existing-or-missing')
++    if (!filepath) return res.status(400).send('Invalid item path')
++
+@@ -102 +71 @@
+-        path: folderPath
++        path: absoluteFolder
+@@ -116,9 +84,0 @@
+-    let filepath = Path.join(libraryFolder.path, directory)
+-    filepath = fileUtils.filePathToPOSIX(filepath)
+-
+-    // Ensure filepath is inside library folder (prevents directory traversal)
+-    if (!fileUtils.isSameOrSubPath(libraryFolder.path, filepath)) {
+-      Logger.error(`[FileSystemController] Filepath is not inside library folder: ${filepath}`)
+-      return res.sendStatus(400)
+-    }
+-
+@@ -138 +98 @@
+-      possiblePaths.push(fileUtils.filePathToPOSIX(Path.join(folderPath, subdir)))
++      possiblePaths.push(fileUtils.filePathToPOSIX(Path.join(absoluteFolder, subdir)))
+@@ -140 +100 @@
+-        possiblePaths.push(fileUtils.filePathToPOSIX(Path.join(folderPath, Path.dirname(subdir))))
++        possiblePaths.push(fileUtils.filePathToPOSIX(Path.join(absoluteFolder, Path.dirname(subdir))))
+--- a/server/controllers/LibraryController.js
++++ b/server/controllers/LibraryController.js
+@@ -3,0 +4 @@
++const { inspectLibraryPath } = require('../utils/dopameLibraryPaths')
+@@ -61,0 +63 @@
++      !req.body.folders.length ||
+@@ -131,15 +133,5 @@
+-    // Validate folder paths exist or can be created & resolve rel paths
+-    //   returns 400 if a folder fails to access
+-    newLibraryPayload.libraryFolders = req.body.folders.map((f) => {
+-      const fpath = f.fullPath || f.path
+-      f.path = fileUtils.filePathToPOSIX(Path.resolve(fpath))
+-      return f
+-    })
+-    for (const folder of newLibraryPayload.libraryFolders) {
+-      try {
+-        // Create folder if it doesn't exist
+-        await fs.ensureDir(folder.path)
+-      } catch (error) {
+-        Logger.error(`[LibraryController] Failed to ensure folder dir "${folder.path}"`, error)
+-        return res.status(400).send(`Invalid request. Invalid folder directory "${folder.path}"`)
+-      }
++    newLibraryPayload.libraryFolders = []
++    for (const folder of req.body.folders) {
++      const path = await inspectLibraryPath(folder.path ?? folder.fullPath, 'create-directory')
++      if (!path) return res.status(400).send('Invalid library folder. Choose a path inside the app library.')
++      newLibraryPayload.libraryFolders.push({ path })
+@@ -384,8 +376,6 @@
+-      req.body.folders = req.body.folders.map((f) => {
+-        if (!f.id) {
+-          const path = f.fullPath || f.path
+-          f.path = fileUtils.filePathToPOSIX(Path.resolve(path))
+-          newFolderPaths.push(f.path)
+-        }
+-        return f
+-      })
++      for (const folder of req.body.folders) {
++        if (folder?.id && req.library.libraryFolders.some((existing) => existing.id === folder.id)) continue
++        const path = await inspectLibraryPath(folder?.path ?? folder?.fullPath, 'create-directory')
++        if (!path) return res.status(400).send('Invalid library folder. Choose a path inside the app library.')
++        newFolderPaths.push(path)
++      }
+@@ -393,14 +382,0 @@
+-        const pathExists = await fs.pathExists(path)
+-        if (!pathExists) {
+-          const success = await fs
+-            .ensureDir(path)
+-            .then(() => true)
+-            .catch((error) => {
+-              Logger.error(`[LibraryController] Failed to ensure folder dir "${path}"`, error)
+-              return false
+-            })
+-          if (!success) {
+-            Logger.error(`[LibraryController] Invalid folder directory "${path}"`)
+-            return res.status(400).send(`Invalid folder directory "${path}"`)
+-          }
+-        }
+--- a/server/controllers/LibraryItemController.js
++++ b/server/controllers/LibraryItemController.js
+@@ -1,0 +2 @@
++const { inspectStoredPath } = require('../utils/dopameLibraryPaths')
+@@ -11 +12 @@
+-const { reqSupportsWebp, clampPositiveInt } = require('../utils/index')
++const { clampPositiveInt } = require('../utils/index')
+@@ -115,3 +116 @@
+-    const hardDelete = req.query.hard == 1 // Delete from file system
+-    const libraryItemPath = req.libraryItem.path
+-
++    if (req.query.hard == 1) return res.sendStatus(403)
+@@ -134,6 +132,0 @@
+-    if (hardDelete) {
+-      Logger.info(`[LibraryItemController] Deleting library item from file system at "${libraryItemPath}"`)
+-      await fs.remove(libraryItemPath).catch((error) => {
+-        Logger.error(`[LibraryItemController] Failed to delete library item from file system at "${libraryItemPath}"`, error)
+-      })
+-    }
+@@ -428 +421 @@
+-      format: format || (reqSupportsWebp(req) ? 'webp' : 'jpeg'),
++      format,
+@@ -563 +556 @@
+-    const hardDelete = req.query.hard == 1 // Delete files from filesystem
++    if (req.query.hard == 1) return res.sendStatus(403)
+@@ -586,2 +579 @@
+-      const libraryItemPath = libraryItem.path
+-      Logger.info(`[LibraryItemController] (${hardDelete ? 'Hard' : 'Soft'}) deleting Library Item "${libraryItem.media.title}" with id "${libraryItem.id}"`)
++      Logger.info(`[LibraryItemController] Removing Library Item "${libraryItem.media.title}" with id "${libraryItem.id}"`)
+@@ -603,6 +594,0 @@
+-      if (hardDelete) {
+-        Logger.info(`[LibraryItemController] Deleting library item from file system at "${libraryItemPath}"`)
+-        await fs.remove(libraryItemPath).catch((error) => {
+-          Logger.error(`[LibraryItemController] Failed to delete library item from file system at "${libraryItemPath}"`, error)
+-        })
+-      }
+@@ -1222,0 +1209,2 @@
++    const kind = req.libraryItem.isFile ? 'file' : 'directory'
++    if (!await inspectStoredPath(req.libraryItem.path, kind)) return res.sendStatus(404)
+@@ -1232 +1220 @@
+-      if (!req.libraryFile) {
++      if (!req.libraryFile || !await inspectStoredPath(req.libraryFile.metadata?.path, 'file')) {
+--- a/server/controllers/MiscController.js
++++ b/server/controllers/MiscController.js
+@@ -2,0 +3,3 @@
++const { constants } = require('node:fs')
++const { copyFile, lstat, mkdtemp, rename, rm } = require('node:fs/promises')
++const { inspectLibraryPath, inspectStoredPath, isPathSegment, relativeLibraryPath } = require('../utils/dopameLibraryPaths')
+@@ -75,7 +78 @@
+-    // Podcasts should only be one folder deep
+-    const outputDirectoryParts = library.isPodcast ? [title] : [author, series, title]
+-    // `.filter(Boolean)` to strip out all the potentially missing details (eg: `author`)
+-    // before sanitizing all the directory parts to remove illegal chars and finally prepending
+-    // the base folder path
+-    const cleanedOutputDirectoryParts = outputDirectoryParts.filter(Boolean).map((part) => sanitizeFilename(part))
+-    const outputDirectory = Path.join(...[folder.path, ...cleanedOutputDirectoryParts])
++    if (!await inspectStoredPath(folder.path)) return res.sendStatus(400)
+@@ -82,0 +80,10 @@
++    const parts = (library.isPodcast ? [title] : [author, series, title]).filter(Boolean).map((part) => sanitizeFilename(part))
++    const names = files.map((file) => sanitizeFilename(file.name))
++    if (!parts.every(isPathSegment) || !names.every(isPathSegment) || new Set(names).size !== names.length ||
++      files.some((file) => !file.size || file.truncated)) return res.sendStatus(400)
++
++    const base = relativeLibraryPath(folder.path)
++    const parent = await inspectLibraryPath([base === '.' ? null : base, ...parts.slice(0, -1)].filter(Boolean).join('/') || '.', 'create-directory')
++    if (!parent) return res.sendStatus(400)
++    const destination = Path.join(parent, parts.at(-1))
++    let staging
+@@ -84 +91,12 @@
+-      await fs.ensureDir(outputDirectory)
++      staging = await mkdtemp(Path.join(global.DopameTempRoot, 'book-'))
++      for (const [index, file] of files.entries()) {
++        await copyFile(file.tempFilePath, Path.join(staging, names[index]), constants.COPYFILE_EXCL)
++      }
++      if (!await inspectStoredPath(parent)) return res.sendStatus(400)
++      const existing = await lstat(destination).catch((error) => {
++        if (error.code !== 'ENOENT') throw error
++        return null
++      })
++      if (existing) return res.sendStatus(409)
++      await rename(staging, destination)
++      res.sendStatus(200)
+@@ -86,18 +104,5 @@
+-      Logger.error('[MiscController] Failed to create upload directory', outputDirectory, error)
+-      return res.sendStatus(500)
+-    }
+-
+-    Logger.info(`Uploading ${files.length} files to`, outputDirectory)
+-
+-    for (const file of files) {
+-      const path = Path.join(outputDirectory, sanitizeFilename(file.name))
+-
+-      await file
+-        .mv(path)
+-        .then(() => {
+-          return true
+-        })
+-        .catch((error) => {
+-          Logger.error('Failed to move file', path, error)
+-          return false
+-        })
++      if (error.code === 'EEXIST' || error.code === 'ENOTEMPTY') return res.sendStatus(409)
++      Logger.error('[MiscController] Could not commit uploaded files')
++      res.sendStatus(500)
++    } finally {
++      if (staging) await rm(staging, { recursive: true, force: true }).catch(() => {})
+@@ -105,2 +109,0 @@
+-
+-    res.sendStatus(200)
+--- a/server/controllers/SessionController.js
++++ b/server/controllers/SessionController.js
+@@ -1,0 +2 @@
++const { inspectStoredPath } = require('../utils/dopameLibraryPaths')
+@@ -6 +7 @@
+-const { getAudioMimeTypeFromExtname, encodeUriPath } = require('../utils/fileUtils')
++const { getAudioMimeTypeFromExtname } = require('../utils/fileUtils')
+@@ -288 +289 @@
+-      Logger.error(`[SessionController] Unable to find playback session with id=${req.params.id}`)
++      Logger.debug('[SessionController] Playback session not found')
+@@ -299 +300 @@
+-      Logger.error(`[SessionController] Unable to find audio track with index=${audioTrackIndex}`)
++      Logger.debug('[SessionController] Audio track not found')
+@@ -301,0 +303,4 @@
++
++    const user = await Database.userModel.getUserById(playbackSession.userId)
++    const item = await Database.libraryItemModel.getExpandedById(playbackSession.libraryItemId)
++    if (!user?.isActive || !item?.media || !user.checkCanAccessLibraryItem(item)) return res.sendStatus(404)
+@@ -310,13 +315,3 @@
+-    if (!audioTrack.metadata?.path) {
+-      Logger.error(`[SessionController] Invalid audio track "${audioTrack.index}" for session "${req.params.id}"`)
+-      return res.sendStatus(500)
+-    }
+-
+-    const user = await Database.userModel.getUserById(playbackSession.userId)
+-    Logger.debug(`[SessionController] Serving audio track ${audioTrack.index} for session "${req.params.id}" belonging to user "${user.username}"`)
+-
+-    if (global.XAccel) {
+-      const encodedURI = encodeUriPath(global.XAccel + audioTrack.metadata.path)
+-      Logger.debug(`Use X-Accel to serve static file ${encodedURI}`)
+-      return res.status(204).header({ 'X-Accel-Redirect': encodedURI }).send()
+-    }
++    const mediaPath = await inspectStoredPath(audioTrack.metadata?.path, 'file')
++    if (!mediaPath) return res.sendStatus(404)
++    res.set('Cache-Control', 'no-store')
+@@ -325 +320 @@
+-    const audioMimeType = getAudioMimeTypeFromExtname(Path.extname(audioTrack.metadata.path))
++    const audioMimeType = getAudioMimeTypeFromExtname(Path.extname(mediaPath))
+@@ -329 +324 @@
+-    res.sendFile(audioTrack.metadata.path)
++    res.sendFile(mediaPath)
+@@ -343 +338 @@
+-      Logger.error(`[SessionController] Non-admin user "${req.user.username}" attempting to access session belonging to another user "${req.params.id}"`)
++      Logger.error(`[SessionController] Non-admin user "${req.user.username}" attempting to access session belonging to another user`)
+@@ -360 +355 @@
+-      Logger.error(`[SessionController] Unable to find playback session with id=${req.params.id}`)
++      Logger.debug('[SessionController] Playback session not found')
+@@ -365 +360 @@
+-      Logger.error(`[SessionController] Non-admin user "${req.user.username}" attempted to access session belonging to another user "${req.params.id}"`)
++      Logger.error(`[SessionController] Non-admin user "${req.user.username}" attempted to access session belonging to another user`)
+--- a/server/libs/recursiveReaddirAsync/index.js
++++ b/server/libs/recursiveReaddirAsync/index.js
+@@ -72 +72 @@
+-      exports.FS.stat(file, function (err, stats) {
++      exports.FS.lstat(file, function (err, stats) {
+@@ -304 +304 @@
+-      if ((collection[i].isDirectory && settings.ignoreFolders &&
++      if (collection[i].unsafePath || (collection[i].isDirectory && settings.ignoreFolders &&
+@@ -324,0 +325,2 @@
++    collection[i].unsafePath = !stats.isDirectory() && (!stats.isFile() || stats.nlink !== 1);
++    if (collection[i].unsafePath) return collection;
+--- a/server/managers/PlaybackSessionManager.js
++++ b/server/managers/PlaybackSessionManager.js
+@@ -2,0 +3 @@
++const { inspectStoredPath } = require('../utils/dopameLibraryPaths')
+@@ -84,0 +86 @@
++    if (!session) return res.sendStatus(404)
+@@ -205 +207 @@
+-      Logger.debug(`[PlaybackSessionManager] Inserting new session for "${session.displayTitle}" (${session.id})`)
++      Logger.debug(`[PlaybackSessionManager] Inserting new session for "${session.displayTitle}"`)
+@@ -219 +221 @@
+-      Logger.debug(`[PlaybackSessionManager] Updated session for "${session.displayTitle}" (${session.id})`)
++      Logger.debug(`[PlaybackSessionManager] Updated session for "${session.displayTitle}"`)
+@@ -320,0 +323,4 @@
++    const trackList = libraryItem.getTrackList(episodeId)
++    const allowedTracks = await Promise.all(trackList.map((track) => inspectStoredPath(track.metadata?.path, 'file')))
++    if (!allowedTracks.length || allowedTracks.some((path) => !path)) return null
++
+@@ -340,2 +346,2 @@
+-      Logger.debug(`[PlaybackSessionManager] "${user.username}" starting direct play session for item "${libraryItem.id}" with id ${newPlaybackSession.id} (Device: ${newPlaybackSession.deviceDescription})`)
+-      audioTracks = libraryItem.getTrackList(episodeId)
++      Logger.debug(`[PlaybackSessionManager] "${user.username}" starting direct play session for item "${libraryItem.id}" (session started) (Device: ${newPlaybackSession.deviceDescription})`)
++      audioTracks = trackList
+@@ -389 +395 @@
+-    Logger.debug(`[PlaybackSessionManager] syncSession "${session.id}" (Device: ${session.deviceDescription}) | Total Time Listened: ${session.timeListening}`)
++    Logger.debug(`[PlaybackSessionManager] syncSession (Device: ${session.deviceDescription}) | Total Time Listened: ${session.timeListening}`)
+@@ -427 +433 @@
+-    Logger.debug(`[PlaybackSessionManager] closeSession "${session.id}"`)
++    Logger.debug(`[PlaybackSessionManager] closeSession`)
+@@ -455 +461 @@
+-    Logger.debug(`[PlaybackSessionManager] Removed session "${sessionId}"`)
++    Logger.debug(`[PlaybackSessionManager] Removed session`)
+@@ -494 +500 @@
+-      Logger.info(`[PlaybackSessionManager] Closing stale session "${session.displayTitle}" (${session.id}) last updated at ${sessionLastUpdate}`)
++      Logger.info(`[PlaybackSessionManager] Closing stale session "${session.displayTitle}" last updated at ${sessionLastUpdate}`)
+--- a/server/models/LibraryFolder.js
++++ b/server/models/LibraryFolder.js
+@@ -1,0 +2 @@
++const { relativeLibraryPath } = require('../utils/dopameLibraryPaths')
+@@ -49,0 +51 @@
++    const path = relativeLibraryPath(this.path)
+@@ -52 +54,2 @@
+-      fullPath: this.path,
++      path,
++      fullPath: path || '',
+--- a/server/models/LibraryItem.js
++++ b/server/models/LibraryItem.js
+@@ -1,0 +2 @@
++const { inspectCoverPath } = require('../utils/dopameLibraryPaths')
+@@ -605 +606 @@
+-    return libraryItem.media.coverPath
++    return inspectCoverPath(libraryItem.media?.coverPath)
+--- a/server/objects/settings/ServerSettings.js
++++ b/server/objects/settings/ServerSettings.js
+@@ -14,2 +13,0 @@
+-  'storeCoverWithItem',
+-  'storeMetadataWithItem',
+@@ -124,2 +122,2 @@
+-    this.storeCoverWithItem = !!settings.storeCoverWithItem
+-    this.storeMetadataWithItem = !!settings.storeMetadataWithItem
++    this.storeCoverWithItem = false
++    this.storeMetadataWithItem = false
+@@ -191,8 +188,0 @@
+-    if (settings.storeCoverWithBook != undefined) {
+-      // storeCoverWithBook was renamed to storeCoverWithItem in 2.0.0
+-      this.storeCoverWithItem = !!settings.storeCoverWithBook
+-    }
+-    if (settings.storeMetadataWithBook != undefined) {
+-      // storeMetadataWithBook was renamed to storeMetadataWithItem in 2.0.0
+-      this.storeMetadataWithItem = !!settings.storeMetadataWithBook
+-    }
+--- a/server/routers/ApiRouter.js
++++ b/server/routers/ApiRouter.js
+@@ -96 +95,0 @@
+-    this.router.post('/libraries/:id/remove-metadata', LibraryController.middleware.bind(this), LibraryController.removeAllMetadataFiles.bind(this))
+@@ -126 +124,0 @@
+-    this.router.delete('/items/:id/file/:fileid', LibraryItemController.middleware.bind(this), LibraryItemController.deleteLibraryFile.bind(this))
+@@ -205,3 +203 @@
+-    this.router.get('/backups/:id/apply', BackupController.middleware.bind(this), BackupController.apply.bind(this))
+-    this.router.post('/backups/upload', BackupController.middleware.bind(this), fileUploadParser, BackupController.upload.bind(this))
+-    this.router.patch('/backups/path', BackupController.middleware.bind(this), BackupController.updatePath.bind(this))
++    // Host-path overrides and imported backups require a separate restore workflow.
+@@ -249 +245 @@
+-    this.router.post('/podcasts', PodcastController.create.bind(this))
++    // Podcast import submits a host filesystem path in this upstream version.
+@@ -252 +247,0 @@
+-    this.router.post('/podcasts/opml/create', PodcastController.bulkCreatePodcastsFromOpmlFeedUrls.bind(this))
+@@ -303,4 +297,0 @@
+-    this.router.post('/tools/item/:id/encode-m4b', ToolsController.middleware.bind(this), ToolsController.encodeM4b.bind(this))
+-    this.router.delete('/tools/item/:id/encode-m4b', ToolsController.middleware.bind(this), ToolsController.cancelM4bEncode.bind(this))
+-    this.router.post('/tools/item/:id/embed-metadata', ToolsController.middleware.bind(this), ToolsController.embedAudioFileMetadata.bind(this))
+-    this.router.post('/tools/batch/embed-metadata', ToolsController.middleware.bind(this), ToolsController.batchEmbedMetadata.bind(this))
+@@ -361 +352 @@
+-    this.router.post('/watcher/update', MiscController.updateWatchedPath.bind(this))
++    // External watcher events can carry host paths and are unavailable in this app.
+--- a/server/scanner/LibraryItemScanner.js
++++ b/server/scanner/LibraryItemScanner.js
+@@ -5,0 +6 @@
++const { inspectStoredPath } = require('../utils/dopameLibraryPaths')
+@@ -133,0 +135 @@
++      if (!await inspectStoredPath(fileItem.fullpath, 'file')) continue
+--- a/server/scanner/LibraryScanner.js
++++ b/server/scanner/LibraryScanner.js
+@@ -9,0 +10 @@
++const { inspectStoredPath } = require('../utils/dopameLibraryPaths')
+@@ -61,0 +63,6 @@
++    for (const folder of library.libraryFolders) {
++      if (await inspectStoredPath(folder.path)) continue
++      Logger.warn('[LibraryScanner] Choose a folder inside the app library before scanning')
++      return
++    }
++
+--- /dev/null
++++ b/server/utils/dopameLibraryPaths.js
+@@ -0,0 +1,61 @@
++const Path = require('node:path')
++const { lstat, mkdir } = require('node:fs/promises')
++
++function isPathSegment(value) {
++  return typeof value === 'string' && value.length > 0 && value !== '.' && value !== '..' && !/[\\/:\x00-\x1f\x7f]/.test(value)
++}
++
++function relativeLibraryPath(path, root = global.DopameLibraryRoot) {
++  if (typeof path !== 'string' || !Path.isAbsolute(path) || Path.normalize(path) !== path) return null
++  const relative = Path.relative(root, path)
++  if (!relative) return '.'
++  if (Path.isAbsolute(relative) || !relative.split(Path.sep).every(isPathSegment)) return null
++  return relative.split(Path.sep).join('/')
++}
++
++async function inspectLibraryPath(relative, kind = 'directory', root = global.DopameLibraryRoot) {
++  const parts = relative === '.' ? [] : typeof relative === 'string' && relative.split('/')
++  if (!parts || !parts.every(isPathSegment)) return null
++
++  let path = root
++  if (!(await lstat(path).catch(() => null))?.isDirectory()) return null
++  if (!parts.length) return kind === 'file' ? null : path
++
++  for (const [index, part] of parts.entries()) {
++    path = Path.join(path, part)
++    const last = index === parts.length - 1
++    let info
++    try {
++      info = await lstat(path)
++    } catch (error) {
++      if (error.code !== 'ENOENT') return null
++      if (kind === 'existing-or-missing') return Path.join(path, ...parts.slice(index + 1))
++      if (kind !== 'create-directory') return null
++      try {
++        await mkdir(path, { mode: 0o700 })
++      } catch (error) {
++        if (error.code !== 'EEXIST') return null
++      }
++      info = await lstat(path).catch(() => null)
++    }
++    if (last && kind === 'file') {
++      if (!info?.isFile() || info.nlink !== 1) return null
++    } else if (last && kind === 'existing-or-missing') {
++      if (!info?.isDirectory() && (!info?.isFile() || info.nlink !== 1)) return null
++    } else if (!info?.isDirectory()) {
++      return null
++    }
++  }
++  return path
++}
++
++async function inspectStoredPath(path, kind) {
++  return inspectLibraryPath(relativeLibraryPath(path), kind)
++}
++
++async function inspectCoverPath(path) {
++  return await inspectStoredPath(path, 'file') ||
++    inspectLibraryPath(relativeLibraryPath(path, global.MetadataPath), 'file', global.MetadataPath)
++}
++
++module.exports = { isPathSegment, relativeLibraryPath, inspectLibraryPath, inspectStoredPath, inspectCoverPath }
+--- a/server/utils/fileUploadMiddleware.js
++++ b/server/utils/fileUploadMiddleware.js
+@@ -19 +19 @@
+-    tempFileDir: Path.join(global.MetadataPath, 'tmp')
++    tempFileDir: global.DopameTempRoot
+@@ -47 +47 @@
+-  const tmpDir = Path.join(global.MetadataPath, 'tmp')
++  const tmpDir = global.DopameTempRoot
+--- a/server/utils/fileUtils.js
++++ b/server/utils/fileUtils.js
+@@ -6,0 +7 @@
++const { inspectStoredPath } = require('./dopameLibraryPaths')
+@@ -185,0 +187 @@
++  if (!await inspectStoredPath(Path.normalize(path).replace(/\/$/, ''))) return []

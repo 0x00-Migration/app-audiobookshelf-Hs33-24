@@ -1,0 +1,11 @@
+FFmpeg and FFprobe use code from the FFmpeg project
+(https://ffmpeg.org/), licensed under the GNU Lesser General Public
+License, version 2.1 or later. The distributed tools incorporate zlib
+and the musl C library with compiler runtime code from Zig. The license
+notices accompany this file.
+
+The corresponding source, local modifications and build recipe are in
+the vendor/ffmpeg and scripts/build-media.sh paths of the Audiobookshelf
+application repository. Use the repository revision associated with the
+distributed package to obtain the code corresponding to these tools.
+https://github.com/0x00-Migration/app-audiobookshelf-Hs33-24/tree/main/vendor/ffmpeg

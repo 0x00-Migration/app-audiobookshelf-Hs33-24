@@ -1,0 +1,1054 @@
+--- a/components/modals/libraries/LazyFolderChooser.vue
++++ b/components/modals/libraries/LazyFolderChooser.vue
+@@ -1,13 +1,13 @@
+ <template>
+-  <div class="w-full h-full bg-bg absolute top-0 left-0 px-4 py-4 z-10">
+-    <div class="flex items-center py-1 mb-2">
++  <div class="absolute inset-0 z-10 flex flex-col bg-bg px-4 py-4">
++    <div class="flex shrink-0 items-center py-1 mb-2">
+       <span class="material-symbols text-3xl cursor-pointer hover:text-gray-300" @click="$emit('back')">arrow_back</span>
+       <p class="px-4 text-xl">{{ $strings.HeaderChooseAFolder }}</p>
+     </div>
+-    <div v-if="rootDirs.length" class="w-full bg-primary/70 py-1 px-4 mb-2">
++    <div v-if="rootDirs.length" class="w-full shrink-0 bg-primary/70 py-1 px-4 mb-2">
+       <p class="font-mono truncate">{{ selectedPath || '/' }}</p>
+     </div>
+-    <div v-if="rootDirs.length" class="relative flex bg-primary/50 p-4 folder-container">
++    <div v-if="rootDirs.length" class="relative flex min-h-0 flex-1 bg-primary/50 p-4">
+       <div class="w-1/2 border-r border-bg h-full overflow-y-auto">
+         <div v-if="level > 0" class="w-full p-1 cursor-pointer flex items-center hover:bg-white/10" @click="goBack">
+           <span class="material-symbols fill text-yellow-200" style="font-size: 1.2rem">folder</span>
+@@ -29,16 +29,16 @@
+         <ui-loading-indicator />
+       </div>
+     </div>
+-    <div v-else-if="initialLoad" class="py-12 text-center">
++    <div v-else-if="initialLoad" class="flex-1 py-12 text-center">
+       <p>{{ $strings.MessageLoadingFolders }}</p>
+     </div>
+-    <div v-else class="py-12 text-center max-w-sm mx-auto">
++    <div v-else class="flex-1 py-12 text-center max-w-sm mx-auto">
+       <p class="text-lg mb-2">{{ $strings.MessageNoFoldersAvailable }}</p>
+       <p class="text-gray-300 mb-2">{{ $strings.NoteFolderPicker }}</p>
+     </div>
+
+-    <div class="w-full py-2">
+-      <ui-btn :disabled="!selectedPath" color="bg-primary" class="w-full mt-2" @click="selectFolder">{{ $strings.ButtonSelectFolderPath }}</ui-btn>
++    <div class="w-full shrink-0 py-2">
++      <ui-btn :disabled="loadingDirs || !selectedPath" color="bg-primary" class="w-full mt-2" @click="selectFolder">{{ $strings.ButtonSelectFolderPath }}</ui-btn>
+     </div>
+   </div>
+ </template>
+@@ -55,20 +55,17 @@
+     return {
+       initialLoad: false,
+       loadingDirs: false,
+-      isPosix: true,
+       rootDirs: [],
+       directories: [],
+       selectedPath: '',
+       subdirs: [],
+-      level: 0,
+-      currentDir: null,
+-      previousDir: null
++      level: 0
+     }
+   },
+   computed: {
+     _directories() {
+       return this.directories.map((d) => {
+-        var isUsed = !!this.paths.find((path) => path.endsWith(d.path))
++        var isUsed = this.paths.includes(d.path)
+         var isSelected = d.path === this.selectedPath
+         var classes = []
+         if (isSelected) classes.push('dir-selected')
+@@ -83,7 +80,7 @@
+     },
+     _subdirs() {
+       return this.subdirs.map((d) => {
+-        var isUsed = !!this.paths.find((path) => path.endsWith(d.path))
++        var isUsed = this.paths.includes(d.path)
+         var classes = []
+         if (isUsed) classes.push('dir-used')
+         return {
+@@ -96,55 +93,32 @@
+   },
+   methods: {
+     async goBack() {
+-      let selPath = this.selectedPath.replace(/^\//, '')
+-      var splitPaths = selPath.split('/')
+-
+-      let previousPath = ''
+-      let lookupPath = ''
+-
+-      if (splitPaths.length > 2) {
+-        lookupPath = splitPaths.slice(0, -2).join('/')
+-      }
+-      previousPath = splitPaths.slice(0, -1).join('/')
+-
+-      if (!this.isPosix) {
+-        // For windows drives add a trailing slash. e.g. C:/
+-        if (!this.isPosix && lookupPath.endsWith(':')) {
+-          lookupPath += '/'
+-        }
+-        if (!this.isPosix && previousPath.endsWith(':')) {
+-          previousPath += '/'
+-        }
+-      } else {
+-        // Add leading slash
+-        if (previousPath) previousPath = '/' + previousPath
+-        if (lookupPath) lookupPath = '/' + lookupPath
+-      }
+-
++      const segments = this.selectedPath.split('/')
++      const lookupPath = segments.slice(0, -2).join('/') || '.'
+       this.level--
+       this.subdirs = this.directories
+-      this.selectedPath = previousPath
+-      this.directories = await this.fetchDirs(lookupPath, this.level)
++      this.selectedPath = segments.slice(0, -1).join('/') || '.'
++      this.directories = this.level === 0 ? this.rootDirs : (await this.fetchDirs(lookupPath, this.level)) ?? []
+     },
+     async selectDir(dir) {
+       if (dir.isUsed) return
+       this.selectedPath = dir.path
+       this.level = dir.level
+-      this.subdirs = await this.fetchDirs(dir.path, dir.level + 1)
++      this.subdirs = (await this.fetchDirs(dir.path, dir.level + 1)) ?? []
+     },
+     async selectSubDir(dir) {
+       if (dir.isUsed) return
+       this.selectedPath = dir.path
+       this.level = dir.level
+       this.directories = this.subdirs
+-      this.subdirs = await this.fetchDirs(dir.path, dir.level + 1)
++      this.subdirs = (await this.fetchDirs(dir.path, dir.level + 1)) ?? []
+     },
+     selectFolder() {
+       if (!this.selectedPath) {
+         console.error('No Selected path')
+         return
+       }
+-      if (this.paths.find((p) => p.startsWith(this.selectedPath))) {
++      if (this.paths.some((path) => this.selectedPath === '.' || path === this.selectedPath || path.startsWith(`${this.selectedPath}/`))) {
+         this.$toast.error(`Oops, you cannot add a parent directory of a folder already added`)
+         return
+       }
+@@ -154,16 +128,11 @@
+     fetchDirs(path, level) {
+       this.loadingDirs = true
+       return this.$axios
+-        .$get(`/api/filesystem?path=${path}&level=${level}`)
+-        .then((data) => {
+-          console.log('Fetched directories', data.directories)
+-          this.isPosix = !!data.posix
+-          return data.directories
+-        })
+-        .catch((error) => {
+-          console.error('Failed to get filesystem paths', error)
++        .$get('/api/filesystem', { params: { path, level } })
++        .then((data) => data.directories)
++        .catch(() => {
+           this.$toast.error(this.$strings.ToastFailedToLoadData)
+-          return []
++          return null
+         })
+         .finally(() => {
+           this.loadingDirs = false
+@@ -171,12 +140,14 @@
+     },
+     async init() {
+       this.initialLoad = true
+-      this.rootDirs = await this.fetchDirs('', 0)
++      const children = await this.fetchDirs('.', 1)
+       this.initialLoad = false
++      if (!children) return
+
++      this.rootDirs = [{ path: '.', dirname: this.$strings.LabelLibrary, level: 0 }]
+       this.directories = this.rootDirs
+-      this.subdirs = []
+-      this.selectedPath = ''
++      this.subdirs = children
++      this.selectedPath = '.'
+     }
+   },
+   mounted() {
+@@ -194,9 +165,4 @@
+ .dir-item.dir-used {
+   background-color: rgba(255, 25, 0, 0.1);
+ }
+-.folder-container {
+-  max-height: calc(100% - 130px);
+-  height: calc(100% - 130px);
+-  min-height: calc(100% - 130px);
+-}
+ </style>
+--- a/layouts/default.vue
++++ b/layouts/default.vue
+@@ -140,13 +140,11 @@
+     reconnectFailed() {
+       console.error('[SOCKET] reconnect failed')
+     },
+-    authFailed(payload) {
+-      console.error('[SOCKET] auth failed', payload.message)
++    authFailed() {
++      console.error('[SOCKET] Authentication failed')
+       this.isSocketAuthenticated = false
+     },
+     init(payload) {
+-      console.log('Init Payload', payload)
+-
+       if (payload.usersOnline) {
+         this.$store.commit('users/setUsersOnline', payload.usersOnline)
+       }
+@@ -297,7 +295,6 @@
+         if (this.$store.getters['getIsMediaStreaming'](payload.data.libraryItemId, payload.data.episodeId) && this.$store.state.playbackSessionId !== payload.sessionId) {
+           this.multiSessionOtherSessionId = payload.sessionId
+           this.multiSessionCurrentSessionId = this.$store.state.playbackSessionId
+-          console.log(`Media progress was updated from another session (${this.multiSessionOtherSessionId}) for currently open media. Device description=${payload.deviceDescription}. Current session id=${this.multiSessionCurrentSessionId}`)
+           if (this.$store.state.streamIsPlaying) {
+             this.$toast.update('multiple-sessions', { content: `Another session is open for this item on device ${payload.deviceDescription}`, options: { timeout: 20000, type: 'warning', pauseOnFocusLoss: false } }, true)
+           } else {
+@@ -580,7 +577,6 @@
+       this.$axios
+         .$get('/api/tasks?include=queue')
+         .then((payload) => {
+-          console.log('Fetched tasks', payload)
+           if (payload.tasks) {
+             this.$store.commit('tasks/setTasks', payload.tasks)
+           }
+@@ -591,8 +587,8 @@
+             )
+           }
+         })
+-        .catch((error) => {
+-          console.error('Failed to load tasks', error)
++        .catch(() => {
++          console.error('Failed to load tasks')
+         })
+     },
+     changeLanguage(code) {
+@@ -616,8 +612,6 @@
+
+     this.initLocalStorage()
+
+-    this.checkVersionUpdate()
+-
+     this.loadTasks()
+
+     if (this.$route.query.error) {
+--- a/components/modals/changelog/ViewModal.vue
++++ b/components/modals/changelog/ViewModal.vue
+@@ -30,6 +30,12 @@
+       default: () => {}
+     }
+   },
++  watch: {
++    value(open) {
++      // Dopame handles package updates. Fetch upstream release notes when requested.
++      if (open) return this.$store.dispatch('checkForUpdate')
++    }
++  },
+   computed: {
+     show: {
+       get() {
+--- a/nuxt.config.js
++++ b/nuxt.config.js
+@@ -105,12 +105,8 @@
+         }
+       ]
+     },
+-    workbox: {
+-      offline: false,
+-      cacheAssets: false,
+-      preCaching: [],
+-      runtimeCaching: []
+-    }
++    // The packaged app already serves local assets. Do not register the CDN-backed service worker.
++    workbox: false
+   },
+ 
+   // Build Configuration: https://go.nuxtjs.dev/config-build
+--- a/plugins/axios.js
++++ b/plugins/axios.js
+@@ -2,6 +2,7 @@
+   // Track if we're currently refreshing to prevent multiple refresh attempts
+   let isRefreshing = false
+   let failedQueue = []
++  let startupRetryUntil = 0
+
+   const processQueue = (error, token = null) => {
+     failedQueue.forEach(({ resolve, reject }) => {
+@@ -16,7 +17,7 @@
+
+   $axios.onRequest((config) => {
+     if (!config.url) {
+-      console.error('Axios request invalid config', config)
++      console.error('Axios request missing URL')
+       return
+     }
+     if (config.url.startsWith('http:') || config.url.startsWith('https:')) {
+@@ -26,19 +27,31 @@
+     if (bearerToken) {
+       config.headers.common['Authorization'] = `Bearer ${bearerToken}`
+     }
+-
+-    if (process.env.NODE_ENV === 'development') {
+-      console.log('Making request to ' + config.url)
+-    }
+   })
+
+   $axios.onError(async (error) => {
+     const originalRequest = error.config
+     const code = parseInt(error.response && error.response.status)
+-    const message = error.response ? error.response.data || 'Unknown Error' : 'Unknown Error'
+
+-    console.error('Axios error', code, message)
++    // The local backend can serve the SPA while it initializes its database.
++    const { method, url } = originalRequest || {}
++    const startupRequest = (method === 'get' && url === '/status') ||
++      (method === 'post' && (url === '/api/authorize' || url === '/auth/refresh'))
++    if (startupRequest && code === 503 && error.response.data?.ready === false) {
++      const seconds = Number(error.response.headers?.['retry-after'])
++      if (Number.isInteger(seconds) && seconds >= 1 && seconds <= 5) {
++        const now = Date.now()
++        const delay = seconds * 1000
++        if (!startupRetryUntil) startupRetryUntil = now + 30 * 1000
++        if (now + delay <= startupRetryUntil) {
++          await new Promise((resolve) => setTimeout(resolve, delay))
++          return $axios(originalRequest)
++        }
++      }
++    }
+
++    console.error('Axios request failed', code)
++
+     // Handle 401 Unauthorized (token expired)
+     if (code === 401 && !originalRequest._retry) {
+       // Skip refresh for auth endpoints to prevent infinite loops
+@@ -91,7 +104,7 @@
+         // Retry the original request
+         return $axios(originalRequest)
+       } catch (refreshError) {
+-        console.error('Token refresh failed:', refreshError)
++        console.error('Token refresh failed')
+
+         // Process queued requests with error
+         processQueue(refreshError, null)
+--- a/pages/login.vue
++++ b/pages/login.vue
+@@ -9,7 +9,7 @@
+
+     <div class="relative z-10 w-full flex h-full items-center justify-center">
+       <div v-if="criticalError" class="w-full max-w-md rounded-sm border border-error/25 bg-error/10 p-4">
+-        <p class="text-center text-lg font-semibold">{{ $strings.MessageServerCouldNotBeReached }}</p>
++        <p class="text-center text-lg font-semibold">{{ criticalError === 'starting' ? 'The server is still starting. Reopen the app to retry.' : $strings.MessageServerCouldNotBeReached }}</p>
+       </div>
+       <div v-else-if="showInitScreen" class="w-full max-w-lg px-4 md:px-8 pb-8 pt-4">
+         <p class="text-3xl text-white text-center mb-4">Initial Server Setup</p>
+@@ -165,7 +165,7 @@
+         .$post('/init', payload)
+         .then(() => true)
+         .catch((error) => {
+-          console.error('Failed', error.response)
++          console.error('Server setup failed', error.response?.status)
+           const errorMsg = error.response ? error.response.data || 'Unknown Error' : 'Unknown Error'
+           this.$toast.error(errorMsg)
+           return false
+@@ -210,7 +210,7 @@
+         password: this.password || ''
+       }
+       const authRes = await this.$axios.$post('/login', payload).catch((error) => {
+-        console.error('Failed', error.response)
++        console.error('Login failed', error.response?.status)
+         if (error.response) this.error = error.response.data
+         else this.error = 'Unknown Error'
+         return false
+@@ -251,7 +251,7 @@
+           return true
+         })
+         .catch((error) => {
+-          console.error('Authorize error', error)
++          console.error('Authorize error', error.response?.status ?? error.code)
+           return false
+         })
+         .finally(() => {
+@@ -275,8 +275,8 @@
+           }
+         })
+         .catch((error) => {
+-          console.error('Status check failed', error)
+-          this.criticalError = 'Status check failed'
++          console.error('Status check failed', error.response?.status ?? error.code)
++          this.criticalError = error.response?.status === 503 && error.response?.data?.ready === false ? 'starting' : 'unreachable'
+         })
+         .finally(() => {
+           this.processing = false
+--- a/components/modals/libraries/EditLibrary.vue
++++ b/components/modals/libraries/EditLibrary.vue
+@@ -31,7 +31,9 @@
+         <ui-btn class="w-full mt-2" color="bg-primary" @click="browseForFolder">{{ $strings.ButtonBrowseForFolder }}</ui-btn>
+       </div>
+     </div>
+-    <modals-libraries-lazy-folder-chooser v-else :paths="folderPaths" @back="showDirectoryPicker = false" @select="selectFolder" />
++    <div v-else class="library-folder-picker-frame">
++      <modals-libraries-lazy-folder-chooser :paths="folderPaths" @back="showDirectoryPicker = false" @select="selectFolder" />
++    </div>
+   </div>
+ </template>
+
+@@ -163,6 +165,12 @@
+ </script>
+
+ <style>
++.library-folder-picker-frame {
++  /* Preserve the modal's in-flow size while the folder chooser covers the form. */
++  width: calc(100vw - 64px);
++  max-width: 736px;
++  height: 280px;
++}
+ .folders-container {
+   max-height: calc(80vh - 192px);
+ }
+--- a/players/PlayerHandler.js
++++ b/players/PlayerHandler.js
+@@ -194,8 +194,8 @@
+     }
+
+     const path = this.episodeId ? `/api/items/${this.libraryItem.id}/play/${this.episodeId}` : `/api/items/${this.libraryItem.id}/play`
+-    const session = await this.ctx.$axios.$post(path, payload).catch((error) => {
+-      console.error('Failed to start stream', error)
++    const session = await this.ctx.$axios.$post(path, payload).catch(() => {
++      console.error('Failed to start stream')
+     })
+     this.prepareSession(session)
+   }
+@@ -221,8 +221,6 @@
+     this.displayTitle = session.displayTitle
+     this.displayAuthor = session.displayAuthor
+
+-    console.log('[PlayerHandler] Preparing Session', session)
+-
+     var audioTracks = session.audioTracks.map((at) => new AudioTrack(at, session.id, this.ctx.$config.routerBasePath))
+
+     this.ctx.playerLoading = true
+@@ -259,7 +257,7 @@
+     if (this.isHlsTranscode && this.currentSessionId === streamId) {
+       this.player.resetStream(startTime)
+     } else {
+-      console.warn('resetStream mismatch streamId', this.currentSessionId, streamId)
++      console.warn('Stream reset ignored for a different session')
+     }
+   }
+
+@@ -300,8 +298,8 @@
+     }
+     this.listeningTimeSinceSync = 0
+     this.lastSyncTime = 0
+-    return this.ctx.$axios.$post(`/api/session/${this.currentSessionId}/close`, syncData, { timeout: 6000, progress: false }).catch((error) => {
+-      console.error('Failed to close session', error)
++    return this.ctx.$axios.$post(`/api/session/${this.currentSessionId}/close`, syncData, { timeout: 6000, progress: false }).catch(() => {
++      console.error('Failed to close session')
+     })
+   }
+
+@@ -322,8 +320,8 @@
+       .then(() => {
+         this.failedProgressSyncs = 0
+       })
+-      .catch((error) => {
+-        console.error('Failed to update session progress', error)
++      .catch(() => {
++        console.error('Failed to update session progress')
+         // After 4 failed sync attempts show an alert toast
+         this.failedProgressSyncs++
+         if (this.failedProgressSyncs >= 4) {
+--- a/players/LocalAudioPlayer.js
++++ b/players/LocalAudioPlayer.js
+@@ -92,7 +92,7 @@
+     }
+   }
+   evtError(error) {
+-    console.error('Player error', error)
++    console.error('Audio playback failed')
+     this.emit('error', error)
+   }
+   evtLoadedMetadata(data) {
+@@ -193,10 +193,10 @@
+         } else if (data.details === Hls.ErrorDetails.FRAG_LOAD_ERROR) {
+           // Only show error if the fragment is not being retried
+           if (data.errorAction?.action !== 5) {
+-            console.error('[HLS] FRAG LOAD ERROR', data)
++            console.error('[HLS] Fragment load failed')
+           }
+         } else {
+-          console.error('[HLS] Error', data.type, data.details, data)
++          console.error('[HLS] Playback failed')
+         }
+       })
+       this.hlsInstance.on(Hls.Events.DESTROYING, () => {
+@@ -218,7 +218,6 @@
+     // When direct play track is loaded current time needs to be set
+     this.trackStartTime = Math.max(0, this.startTime - (this.currentTrack.startOffset || 0))
+     this.player.src = this.currentTrack.relativeContentUrl
+-    console.log(`[LocalPlayer] Loading track src ${this.currentTrack.relativeContentUrl}`)
+     this.player.load()
+   }
+
+--- a/players/castUtils.js
++++ b/players/castUtils.js
+@@ -69,8 +69,8 @@
+   return new Promise((resolve) => {
+     castSession.loadMedia(request).then(
+       () => resolve(true),
+-      (reason) => {
+-        console.error('Load media failed', reason)
++      () => {
++        console.error('Cast media load failed')
+         resolve(false)
+       }
+     )
+--- a/components/app/MediaPlayerContainer.vue
++++ b/components/app/MediaPlayerContainer.vue
+@@ -192,7 +192,7 @@
+         return i.libraryItemId === libraryItemId
+       })
+       if (currentQueueIndex < 0) {
+-        console.error('Media finished not found in queue - using first in queue', this.playerQueueItems)
++        console.error('Media finished not found in queue - using first in queue')
+         currentQueueIndex = -1
+       }
+       if (currentQueueIndex === this.playerQueueItems.length - 1) {
+@@ -353,7 +353,6 @@
+       this.playerHandler.jumpForward()
+     },
+     mediaSessionSeekTo(e) {
+-      console.log('Media session seek to', e)
+       if (e.seekTime !== null && !isNaN(e.seekTime)) {
+         this.playerHandler.seek(e.seekTime)
+       }
+@@ -402,7 +401,6 @@
+           ],
+           chapterInfo
+         })
+-        console.log('Set media session metadata', navigator.mediaSession.metadata)
+
+         navigator.mediaSession.setActionHandler('play', this.mediaSessionPlay)
+         navigator.mediaSession.setActionHandler('pause', this.mediaSessionPause)
+@@ -436,8 +434,8 @@
+       })
+       this.playerHandler.prepareOpenSession(session, this.currentPlaybackRate)
+     },
+-    streamOpen(session) {
+-      console.log(`[MediaPlayerContainer] Stream session open`, session)
++    streamOpen() {
++      console.log('[MediaPlayerContainer] Stream opened')
+     },
+     streamClosed(streamId) {
+       // Stream was closed from the server
+@@ -510,8 +508,8 @@
+         return
+       }
+
+-      const libraryItem = await this.$axios.$get(`/api/items/${libraryItemId}?expanded=1`).catch((error) => {
+-        console.error('Failed to fetch full item', error)
++      const libraryItem = await this.$axios.$get(`/api/items/${libraryItemId}?expanded=1`).catch(() => {
++        console.error('Failed to fetch full item')
+         return null
+       })
+       if (!libraryItem) return
+@@ -539,7 +537,6 @@
+     },
+     sessionClosedEvent(sessionId) {
+       if (this.playerHandler.currentSessionId === sessionId) {
+-        console.log('sessionClosedEvent closing current session', sessionId)
+         this.playerHandler.resetPlayer() // Closes player without reporting to server
+         this.$store.commit('setMediaPlaying', null)
+       }
+--- a/plugins/chromecast.js
++++ b/plugins/chromecast.js
+@@ -7,8 +7,8 @@
+         if (process.env.NODE_ENV === 'development') return coverUrl
+         return `${window.location.origin}${coverUrl}`
+       })
+-    }).catch((error) => {
+-      console.error('failed to fetch books', error)
++    }).catch(() => {
++      console.error('Cast cover lookup failed')
+       return null
+     })
+
+@@ -29,8 +29,6 @@
+     castContext.addEventListener(
+       cast.framework.CastContextEventType.SESSION_STATE_CHANGED,
+       (event) => {
+-        console.log('Session state changed event', event)
+-
+         switch (event.sessionState) {
+           case cast.framework.SessionState.SESSION_STARTED:
+             console.log('[chromecast] CAST SESSION STARTED')
+--- a/store/user.js
++++ b/store/user.js
+@@ -160,7 +160,7 @@
+         return newAccessToken
+       })
+       .catch((error) => {
+-        console.error('Failed to refresh token', error)
++        console.error('Failed to refresh token')
+         commit('setUser', null)
+         commit('setAccessToken', null)
+         // Calling function handles redirect to login
+--- a/pages/share/_slug.vue
++++ b/pages/share/_slug.vue
+@@ -32,8 +32,8 @@
+     if (query.t && !isNaN(query.t)) {
+       endpoint += `?t=${query.t}`
+     }
+-    const mediaItemShare = await app.$axios.$get(endpoint, { timeout: 10000 }).catch((error) => {
+-      console.error('Failed', error)
++    const mediaItemShare = await app.$axios.$get(endpoint, { timeout: 10000 }).catch(() => {
++      console.error('Failed to load shared audio')
+       return null
+     })
+     if (!mediaItemShare) {
+@@ -131,7 +131,6 @@
+       this.jumpForward()
+     },
+     mediaSessionSeekTo(e) {
+-      console.log('Media session seek to', e)
+       if (e.seekTime !== null && !isNaN(e.seekTime)) {
+         this.seek(e.seekTime)
+       }
+@@ -174,7 +173,6 @@
+           ],
+           chapterInfo
+         })
+-        console.log('Set media session metadata', navigator.mediaSession.metadata)
+
+         navigator.mediaSession.setActionHandler('play', this.mediaSessionPlay)
+         navigator.mediaSession.setActionHandler('pause', this.mediaSessionPause)
+@@ -199,8 +197,8 @@
+
+           document.body.style.backgroundColor = color.hex
+         })
+-        .catch((e) => {
+-          console.log(e)
++        .catch(() => {
++          console.warn('Failed to read shared cover')
+         })
+     },
+     playPause() {
+@@ -264,8 +262,8 @@
+       const progress = {
+         currentTime
+       }
+-      this.$axios.$patch(`/public/share/${this.mediaItemShare.slug}/progress`, progress, { progress: false }).catch((error) => {
+-        console.error('Failed to send progress sync', error)
++      this.$axios.$patch(`/public/share/${this.mediaItemShare.slug}/progress`, progress, { progress: false }).catch(() => {
++        console.error('Failed to send progress sync')
+       })
+     },
+     startPlayInterval() {
+@@ -341,8 +339,8 @@
+         this.$store.commit('globals/updateWindowSize', { width: window.innerWidth, height: window.innerHeight })
+       }, 100)
+     },
+-    playerError(error) {
+-      console.error('Player error', error)
++    playerError() {
++      console.error('Shared audio playback failed')
+       this.$toast.error('Failed to play audio on device')
+     },
+     playerFinished() {
+@@ -359,10 +357,6 @@
+     window.addEventListener('resize', this.resize)
+     window.addEventListener('keydown', this.keyDown)
+
+-    if (process.env.NODE_ENV === 'development') {
+-      console.log('Loaded media item share', this.mediaItemShare)
+-    }
+-
+     const startTime = this.playbackSession.currentTime || 0
+
+     this.localAudioPlayer.set(null, this.audioTracks, false, startTime, false)
+--- a/pages/account.vue
++++ b/pages/account.vue
+@@ -195,7 +195,6 @@
+     logout(allDevices = false) {
+       // Disconnect from socket
+       if (this.$root.socket) {
+-        console.log('Disconnecting from socket', this.$root.socket.id)
+         this.$root.socket.removeAllListeners()
+         this.$root.socket.disconnect()
+       }
+@@ -219,8 +218,8 @@
+             this.$router.push('/login')
+           }
+         })
+-        .catch((error) => {
+-          console.error(error)
++        .catch(() => {
++          console.error('Logout failed')
+         })
+         .finally(() => {
+           this.loggingOut = false
+@@ -249,7 +248,7 @@
+           this.resetForm()
+         })
+         .catch((error) => {
+-          console.error('Failed to change password', error)
++          console.error('Failed to change password')
+           let errorMessage = this.$strings.ToastUnknownError
+           if (error.response?.data && typeof error.response.data === 'string') {
+             errorMessage = error.response.data
+@@ -290,8 +289,8 @@
+         .then((data) => {
+           this.ereaderDevicesUpdated(data.ereaderDevices)
+         })
+-        .catch((error) => {
+-          console.error('Failed to delete device', error)
++        .catch(() => {
++          console.error('Failed to delete device')
+           this.$toast.error(this.$strings.ToastRemoveFailed)
+         })
+         .finally(() => {
+@@ -314,8 +313,8 @@
+           this.authSessionsPage = data.page ?? page
+           this.authSessionsNumPages = data.numPages ?? 0
+         })
+-        .catch((error) => {
+-          console.error('Failed to load sessions', error)
++        .catch(() => {
++          console.error('Failed to load sessions')
+         })
+         .finally(() => {
+           this.loadingAuthSessions = false
+@@ -355,8 +354,8 @@
+             this.loadAuthSessions(this.authSessionsPage)
+           }
+         })
+-        .catch((error) => {
+-          console.error('Failed to delete session', error)
++        .catch(() => {
++          console.error('Failed to delete session')
+           this.$toast.error(this.$strings.ToastFailedToDelete)
+         })
+         .finally(() => {
+--- a/components/modals/AccountModal.vue
++++ b/components/modals/AccountModal.vue
+@@ -231,8 +231,8 @@
+                 this.$toast.success(this.$strings.ToastUnlinkOpenIdSuccess)
+                 this.show = false
+               })
+-              .catch((error) => {
+-                console.error('Failed to unlink user from OpenID', error)
++              .catch(() => {
++                console.error('Failed to unlink user from OpenID')
+                 this.$toast.error(this.$strings.ToastUnlinkOpenIdFailed)
+               })
+               .finally(() => {
+@@ -260,8 +260,8 @@
+           this.tags = res.tags
+           this.loadingTags = false
+         })
+-        .catch((error) => {
+-          console.error('Failed to load tags', error)
++        .catch(() => {
++          console.error('Failed to load tags')
+           this.loadingTags = false
+         })
+     },
+@@ -307,10 +307,7 @@
+           if (data.error) {
+             this.$toast.error(`${this.$strings.ToastFailedToUpdate}: ${data.error}`)
+           } else {
+-            console.log('Account updated', data.user)
+-
+             if (data.user.id === this.user.id && data.user.accessToken !== this.user.accessToken) {
+-              console.log('Current user access token was updated')
+               this.$store.commit('user/setAccessToken', data.user.accessToken)
+             }
+
+@@ -320,7 +317,7 @@
+         })
+         .catch((error) => {
+           this.processing = false
+-          console.error('Failed to update account', error)
++          console.error('Failed to update account')
+           var errMsg = error.response ? error.response.data || '' : ''
+           this.$toast.error(errMsg || this.$strings.ToastFailedToUpdate)
+         })
+@@ -346,7 +343,7 @@
+         })
+         .catch((error) => {
+           this.processing = false
+-          console.error('Failed to create account', error)
++          console.error('Failed to create account')
+           var errMsg = error.response ? error.response.data || '' : ''
+           this.$toast.error(errMsg || 'Failed to create account')
+         })
+--- a/components/modals/ListeningSessionModal.vue
++++ b/components/modals/ListeningSessionModal.vue
+@@ -199,7 +199,7 @@
+         })
+         .catch((error) => {
+           this.processing = false
+-          console.error('Failed to delete session', error)
++          console.error('Failed to delete session')
+           var errMsg = error.response ? error.response.data || '' : ''
+           this.$toast.error(errMsg || this.$strings.ToastSessionDeleteFailed)
+         })
+@@ -213,7 +213,7 @@
+           this.$emit('closedSession')
+         })
+         .catch((error) => {
+-          console.error('Failed to close session', error)
++          console.error('Failed to close session')
+           const errMsg = error.response?.data || ''
+           this.$toast.error(errMsg || this.$strings.ToastSessionCloseFailed)
+         })
+--- a/pages/config/sessions.vue
++++ b/pages/config/sessions.vue
+@@ -218,8 +218,8 @@
+           return a.createdAt - b.createdAt
+         })
+       })
+-      .catch((error) => {
+-        console.error('Failed', error)
++      .catch(() => {
++        console.error('Failed to load users')
+         return []
+       })
+     return {
+@@ -365,8 +365,8 @@
+     async clickCurrentTime(session) {
+       if (this.processingGoToTimestamp) return
+       this.processingGoToTimestamp = true
+-      const libraryItem = await this.$axios.$get(`/api/items/${session.libraryItemId}`).catch((error) => {
+-        console.error('Failed to get library item', error)
++      const libraryItem = await this.$axios.$get(`/api/items/${session.libraryItemId}`).catch(() => {
++        console.error('Failed to get library item')
+         return null
+       })
+
+@@ -376,7 +376,7 @@
+         return
+       }
+       if (session.episodeId && !libraryItem.media.episodes.some((ep) => ep.id === session.episodeId)) {
+-        console.error('Episode not found in library item', session.episodeId, libraryItem.media.episodes)
++        console.error('Episode not found in library item')
+         this.$toast.error(this.$strings.ToastFailedToLoadData)
+         this.processingGoToTimestamp = false
+         return
+@@ -474,8 +474,8 @@
+         urlSearchParams.set('user', this.selectedUser)
+       }
+
+-      const data = await this.$axios.$get(`/api/sessions?${urlSearchParams.toString()}`).catch((err) => {
+-        console.error('Failed to load listening sessions', err)
++      const data = await this.$axios.$get(`/api/sessions?${urlSearchParams.toString()}`).catch(() => {
++        console.error('Failed to load listening sessions')
+         return null
+       })
+       this.loading = false
+@@ -496,8 +496,8 @@
+       this.userFilter = data.userId
+     },
+     async loadOpenSessions() {
+-      const data = await this.$axios.$get('/api/sessions/open').catch((err) => {
+-        console.error('Failed to load open sessions', err)
++      const data = await this.$axios.$get('/api/sessions/open').catch(() => {
++        console.error('Failed to load open sessions')
+         return null
+       })
+       if (!data) {
+--- a/components/readers/PdfReader.vue
++++ b/components/readers/PdfReader.vue
+@@ -156,8 +156,8 @@
+     async refreshToken() {
+       if (this.isRefreshing) return
+       this.isRefreshing = true
+-      const newAccessToken = await this.$store.dispatch('user/refreshToken').catch((error) => {
+-        console.error('Failed to refresh token', error)
++      const newAccessToken = await this.$store.dispatch('user/refreshToken').catch(() => {
++        console.error('Failed to refresh token')
+         return null
+       })
+       if (!newAccessToken) {
+@@ -181,7 +181,7 @@
+         await this.refreshToken()
+         return
+       }
+-      console.error(err)
++      console.error('PDF loading failed')
+     },
+     resize() {
+       this.windowWidth = window.innerWidth
+--- a/pages/item/_id/index.vue
++++ b/pages/item/_id/index.vue
+@@ -3,8 +3,8 @@
+     <div id="item-page-wrapper" class="w-full h-full overflow-y-auto px-2 py-6 lg:p-8">
+       <div class="flex flex-col lg:flex-row max-w-6xl mx-auto">
+         <div class="w-full flex justify-center lg:block lg:w-52" style="min-width: 208px">
+-          <div class="relative group" style="height: fit-content">
+-            <covers-book-cover class="relative group-hover:brightness-75 transition cursor-pointer" expand-on-click :library-item="libraryItem" :width="bookCoverWidth" :book-cover-aspect-ratio="bookCoverAspectRatio" />
++          <div class="item-cover-size relative group" :style="{ '--item-cover-width': bookCoverWidth + 'px', '--item-cover-height': bookCoverWidth * bookCoverAspectRatio + 'px' }">
++            <covers-book-cover class="item-cover-size relative group-hover:brightness-75 transition cursor-pointer" expand-on-click :library-item="libraryItem" :width="bookCoverWidth" :book-cover-aspect-ratio="bookCoverAspectRatio" />
+
+             <!-- Item Progress Bar -->
+             <div v-if="!isPodcast" class="absolute bottom-0 left-0 h-1.5 shadow-xs z-10" :class="userIsFinished ? 'bg-success' : 'bg-yellow-400'" :style="{ width: 208 * progressPercent + 'px' }"></div>
+@@ -154,12 +154,12 @@
+     }
+
+     // Include episode downloads for podcasts
+-    var item = await app.$axios.$get(`/api/items/${params.id}?expanded=1&include=downloads,rssfeed,share`).catch((error) => {
+-      console.error('Failed', error)
++    var item = await app.$axios.$get(`/api/items/${params.id}?expanded=1&include=downloads,rssfeed,share`).catch(() => {
++      console.error('Failed to load media item')
+       return false
+     })
+     if (!item) {
+-      console.error('No item...', params.id)
++      console.error('Media item not available')
+       return redirect('/')
+     }
+     if (store.state.libraries.currentLibraryId !== item.libraryId || !store.state.libraries.filterData) {
+@@ -812,6 +812,11 @@
+ </script>
+
+ <style scoped>
++.item-cover-size {
++  width: var(--item-cover-width);
++  height: var(--item-cover-height);
++}
++
+ #item-description {
+   overflow: hidden;
+   display: -webkit-box;
+--- a/pages/config/users/_id/index.vue
++++ b/pages/config/users/_id/index.vue
+@@ -147,15 +147,14 @@
+         .then((data) => {
+           return data || {}
+         })
+-        .catch((err) => {
+-          console.error('Failed to load listening sesions', err)
++        .catch(() => {
++          console.error('Failed to load listening sessions')
+           return {}
+         })
+-      this.listeningStats = await this.$axios.$get(`/api/users/${this.user.id}/listening-stats`).catch((err) => {
+-        console.error('Failed to load listening sesions', err)
++      this.listeningStats = await this.$axios.$get(`/api/users/${this.user.id}/listening-stats`).catch(() => {
++        console.error('Failed to load listening statistics')
+         return []
+       })
+-      console.log('Loaded user listening data', this.listeningSessions, this.listeningStats)
+     }
+   },
+   mounted() {
+--- a/pages/config/users/_id/sessions.vue
++++ b/pages/config/users/_id/sessions.vue
+@@ -75,8 +75,8 @@
+ <script>
+ export default {
+   async asyncData({ params, redirect, app }) {
+-    var user = await app.$axios.$get(`/api/users/${params.id}`).catch((error) => {
+-      console.error('Failed to get user', error)
++    var user = await app.$axios.$get(`/api/users/${params.id}`).catch(() => {
++      console.error('Failed to get user')
+       return null
+     })
+     if (!user) return redirect('/config/users')
+@@ -127,8 +127,8 @@
+     async clickCurrentTime(session) {
+       if (this.processingGoToTimestamp) return
+       this.processingGoToTimestamp = true
+-      const libraryItem = await this.$axios.$get(`/api/items/${session.libraryItemId}`).catch((error) => {
+-        console.error('Failed to get library item', error)
++      const libraryItem = await this.$axios.$get(`/api/items/${session.libraryItemId}`).catch(() => {
++        console.error('Failed to get library item')
+         return null
+       })
+
+@@ -138,7 +138,7 @@
+         return
+       }
+       if (session.episodeId && !libraryItem.media.episodes.some((ep) => ep.id === session.episodeId)) {
+-        console.error('Episode not found in library item', session.episodeId, libraryItem.media.episodes)
++        console.error('Episode not found in library item')
+         this.$toast.error(this.$strings.ToastFailedToLoadData)
+         this.processingGoToTimestamp = false
+         return
+@@ -216,8 +216,8 @@
+       return 'Unknown'
+     },
+     async loadSessions(page) {
+-      const data = await this.$axios.$get(`/api/users/${this.user.id}/listening-sessions?page=${page}&itemsPerPage=${this.itemsPerPage}`).catch((err) => {
+-        console.error('Failed to load listening sesions', err)
++      const data = await this.$axios.$get(`/api/users/${this.user.id}/listening-sessions?page=${page}&itemsPerPage=${this.itemsPerPage}`).catch(() => {
++        console.error('Failed to load listening sessions')
+         return null
+       })
+       if (!data) {
+--- a/store/libraries.js
++++ b/store/libraries.js
+@@ -92,8 +92,8 @@
+         commit('setFolders', res.directories)
+         return res.directories
+       })
+-      .catch((error) => {
+-        console.error('Failed to load dirs', error)
++      .catch(() => {
++        console.error('Failed to load library directories')
+         commit('setFolders', [])
+         return []
+       })
+@@ -133,8 +133,8 @@
+         commit('setCurrentLibrary', { id: libraryId })
+         return data
+       })
+-      .catch((error) => {
+-        console.error('Failed', error)
++      .catch(() => {
++        console.error('Failed to load library')
+         return false
+       })
+   },
+@@ -158,8 +158,8 @@
+         commit('set', data.libraries)
+         commit('setLastLoad', new Date())
+       })
+-      .catch((error) => {
+-        console.error('Failed', error)
++      .catch(() => {
++        console.error('Failed to load libraries')
+         commit('set', [])
+       })
+     return true
+--- a/components/cards/LazyBookCard.vue
++++ b/components/cards/LazyBookCard.vue
+@@ -1,6 +1,6 @@
+ <template>
+-  <div ref="card" :id="`book-card-${index}`" tabindex="0" :style="{ minWidth: coverWidth + 'px', maxWidth: coverWidth + 'px' }" class="absolute rounded-xs z-10 cursor-pointer" @mousedown.prevent @mouseup.prevent @mousemove.prevent @mouseover="mouseover" @mouseleave="mouseleave" @click="clickCard">
+-    <div :id="`cover-area-${index}`" class="relative w-full top-0 left-0 rounded-sm overflow-hidden z-10 bg-primary box-shadow-book" :style="{ height: coverHeight + 'px ' }">
++  <div ref="card" :id="`book-card-${index}`" tabindex="0" :style="{ '--book-card-width': coverWidth + 'px', '--book-card-cover-height': coverHeight + 'px' }" class="library-book-card absolute rounded-xs z-10 cursor-pointer" @mousedown.prevent @mouseup.prevent @mousemove.prevent @mouseover="mouseover" @mouseleave="mouseleave" @click="clickCard">
++    <div :id="`cover-area-${index}`" class="library-book-card-cover relative w-full top-0 left-0 rounded-sm overflow-hidden z-10 bg-primary box-shadow-book">
+       <!-- When cover image does not fill -->
+       <div cy-id="coverBg" v-show="showCoverBg" class="absolute top-0 left-0 w-full h-full overflow-hidden rounded-xs bg-primary">
+         <div class="absolute cover-bg" ref="coverBg" />
+@@ -1105,3 +1105,14 @@
+   }
+ }
+ </script>
++
++<style scoped>
++.library-book-card {
++  min-width: var(--book-card-width);
++  max-width: var(--book-card-width);
++}
++
++.library-book-card-cover {
++  height: var(--book-card-cover-height);
++}
++</style>

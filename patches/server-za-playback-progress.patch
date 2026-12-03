@@ -1,0 +1,1264 @@
+--- a/server/Auth.js
++++ b/server/Auth.js
+@@ -94,9 +94,9 @@
+    * @returns {Promise<Object>} jsonPayload
+    */
+   async getUserLoginResponsePayload(user) {
+-    const libraryIds = await Database.libraryModel.getAllLibraryIds()
++    const [libraryIds, progress] = await Promise.all([Database.libraryModel.getAllLibraryIds(), user.readProgressSnapshot()])
+     return {
+-      user: user.toOldJSONForBrowser(),
++      user: { ...user.toOldJSONForBrowser(), ...progress },
+       userDefaultLibraryId: user.getDefaultLibraryId(libraryIds),
+       serverSettings: Database.serverSettings.toJSONForBrowser(),
+       ereaderDevices: Database.emailSettings.getEReaderDevices(user),
+@@ -487,6 +487,18 @@
+       // Refresh token be alternatively be sent in the header
+       const refreshToken = req.cookies.refresh_token || req.headers['x-refresh-token']
+       const allDevices = req.query.allDevices === '1'
++      let userId = await this.tokenManager.getSessionUserIdForRefreshToken(refreshToken) || req.user?.id
++      if (!userId) {
++        const bearerToken = ExtractJwt.fromAuthHeaderAsBearerToken()(req)
++        const payload = bearerToken && TokenManager.validateAccessToken(bearerToken)
++        if (payload) {
++          const bearerUser = await new Promise((resolve, reject) => {
++            this.tokenManager.jwtAuthCheck(payload, (error, user) => error ? reject(error) : resolve(user)).catch(reject)
++          })
++          userId = bearerUser?.id
++        }
++      }
++      if (userId) await this.onLogout?.(userId)
+
+       // Clear refresh token cookie
+       res.clearCookie('refresh_token', {
+--- a/server/Server.js
++++ b/server/Server.js
+@@ -1,3 +1,4 @@
++const { initializeProgressOrder } = require('./progress-order.cjs')
+ const Path = require('path')
+ const Sequelize = require('sequelize')
+ const express = require('express')
+@@ -99,6 +100,7 @@
+     this.backupManager = new BackupManager()
+     this.abMergeManager = new AbMergeManager()
+     this.playbackSessionManager = new PlaybackSessionManager()
++    this.auth.onLogout = (userId) => this.playbackSessionManager.revokeUserSessions(userId)
+     this.podcastManager = new PodcastManager()
+     this.audioMetadataManager = new AudioMetadataMangaer()
+     this.cronManager = new CronManager(this.podcastManager, this.playbackSessionManager)
+@@ -153,6 +155,7 @@
+     }
+
+     await Database.init(false)
++    await initializeProgressOrder(Database.sequelize)
+
+     if (typeof global.RouterBasePath !== 'string') {
+       throw new Error('[Server] RouterBasePath must be a string before serving requests')
+@@ -450,6 +453,7 @@
+   async stop() {
+     Logger.info('=== Stopping Server ===')
+     Watcher.close()
++    await Promise.all(this.playbackSessionManager.sessions.map((session) => this.playbackSessionManager.removeSession(session.id)))
+     Logger.info('[Server] Watcher Closed')
+     await SocketAuthority.close()
+     Logger.info('[Server] Closing HTTP Server')
+--- a/server/auth/TokenManager.js
++++ b/server/auth/TokenManager.js
+@@ -503,6 +503,15 @@
+     return null
+   }
+
++  async getSessionUserIdForRefreshToken(refreshToken) {
++    if (typeof refreshToken !== 'string' || !refreshToken) return null
++    const session = await Database.sessionModel.findOne({
++      attributes: ['userId'],
++      where: { [Op.or]: [{ refreshToken }, { lastRefreshToken: refreshToken }] }
++    })
++    return session?.userId || null
++  }
++
+   /**
+    * Destroy all JWT sessions for the user that owns this refresh token
+    *
+--- a/server/controllers/MeController.js
++++ b/server/controllers/MeController.js
+@@ -1,3 +1,4 @@
++const { readProgressOrder, withProgressOrder } = require('../progress-order.cjs')
+ const { Request, Response } = require('express')
+ const { Op } = require('sequelize')
+ const Logger = require('../Logger')
+@@ -24,8 +25,8 @@
+    * @param {RequestWithUser} req
+    * @param {Response} res
+    */
+-  getCurrentUser(req, res) {
+-    res.json(req.user.toOldJSONForBrowser())
++  async getCurrentUser(req, res) {
++    res.json({ ...req.user.toOldJSONForBrowser(), ...await req.user.readProgressSnapshot() })
+   }
+
+   /**
+@@ -109,9 +110,8 @@
+    * @param {RequestWithUser} req
+    * @param {Response} res
+    */
+-  getAllMediaProgress(req, res) {
+-    const mediaProgress = req.user.mediaProgresses?.map((mp) => mp.getOldMediaProgress()) || []
+-    res.json({ mediaProgress })
++  async getAllMediaProgress(req, res) {
++    res.set('Cache-Control', 'no-store').json(await req.user.readProgressSnapshot())
+   }
+
+   /**
+@@ -237,85 +237,93 @@
+    * @param {Response} res
+    */
+   async getMediaProgress(req, res) {
+-    const mediaProgress = req.user.getOldMediaProgress(req.params.id, req.params.episodeId || null)
+-    if (!mediaProgress) {
+-      return res.sendStatus(404)
+-    }
+-    res.json(mediaProgress)
+-  }
+-
+-  /**
+-   * DELETE: /api/me/progress/:id
+-   *
+-   * @param {RequestWithUser} req
+-   * @param {Response} res
+-   */
++    const mediaProgress = await Database.sequelize.transaction(async (transaction) => {
++      const target = await req.user.resolveMediaProgressTarget({ libraryItemId: req.params.id, episodeId: req.params.episodeId }, transaction)
++      if (!target.mediaProgress) return null
++      const order = await readProgressOrder(Database.sequelize, { userId: req.user.id, itemId: target.mediaItemId }, transaction)
++      return { ...target.mediaProgress.getOldMediaProgress(), progressRevision: order.revision }
++    })
++    if (!mediaProgress) return res.sendStatus(404)
++    res.set('Cache-Control', 'no-store').json(mediaProgress)
++  }
++
++  async getProgressVersion(req, res) {
++    const { libraryItemId, episodeId, progressId } = req.params
++    const result = await Database.sequelize.transaction(async (transaction) => {
++      let target
++      if (progressId) {
++        const progress = await Database.mediaProgressModel.findOne({ where: { id: progressId, userId: req.user.id }, transaction })
++        if (!progress) return { statusCode: 404 }
++        target = await req.user.resolveMediaProgressTarget(progress.getOldMediaProgress(), transaction)
++      } else {
++        target = await req.user.resolveMediaProgressTarget({ libraryItemId, episodeId }, transaction)
++      }
++      if (target.error) return { statusCode: target.statusCode }
++      const order = await readProgressOrder(Database.sequelize, { userId: req.user.id, itemId: target.mediaItemId }, transaction)
++      return { progressRevision: order.revision, progressId: target.mediaProgress?.id || null }
++    })
++    if (result.statusCode) return res.sendStatus(result.statusCode)
++    res.set('Cache-Control', 'no-store').json(result)
++  }
++
+   async removeMediaProgress(req, res) {
+-    // Verify the media progress belongs to the current user
+-    const mediaProgress = req.user.mediaProgresses.find((mp) => mp.id === req.params.id)
+-    if (!mediaProgress) {
+-      Logger.error(`[MeController] Media progress not found or does not belong to user "${req.user.username}"`)
+-      return res.sendStatus(404)
+-    }
+-
+-    await Database.mediaProgressModel.removeById(req.params.id)
+-    req.user.mediaProgresses = req.user.mediaProgresses.filter((mp) => mp.id !== req.params.id)
+-
+-    SocketAuthority.clientEmitter(req.user.id, 'user_updated', req.user.toOldJSONForBrowser())
+-    res.sendStatus(200)
+-  }
+-
+-  /**
+-   * PATCH: /api/me/progress/:libraryItemId/:episodeId?
+-   * TODO: Update to use mediaItemId and mediaItemType
+-   *
+-   * @param {RequestWithUser} req
+-   * @param {Response} res
+-   */
++    const mediaProgress = await Database.mediaProgressModel.findOne({ where: { id: req.params.id, userId: req.user.id } })
++    if (!mediaProgress) return res.sendStatus(404)
++
++    const target = await req.user.resolveMediaProgressTarget(mediaProgress.getOldMediaProgress())
++    if (target.error) return res.sendStatus(target.statusCode)
++    const key = { userId: req.user.id, itemId: target.mediaItemId }
++    const event = { kind: 'delete', revision: req.body?.progressRevision }
++    const result = await withProgressOrder(Database.sequelize, key, event, (transaction) =>
++      Database.mediaProgressModel.destroy({ where: { id: mediaProgress.id, userId: req.user.id }, transaction }))
++    if (!result.applied) return res.status(409).json({
++      progressRevision: result.revision, progressSnapshot: await req.user.readProgressSnapshot()
++    })
++
++    req.user.forgetMediaProgress(mediaProgress.id)
++    await this.playbackSessionManager.revokeProgressSessions(req.user.id, target.mediaItemId, result.epoch)
++    const progress = await req.user.readProgressSnapshot()
++    SocketAuthority.clientEmitter(req.user.id, 'user_updated', { ...req.user.toOldJSONForBrowser(), ...progress })
++    res.json({ progressRevision: result.revision, progressSnapshot: progress })
++  }
++
+   async createUpdateMediaProgress(req, res) {
+-    const progressUpdatePayload = {
+-      ...req.body,
+-      libraryItemId: req.params.libraryItemId,
+-      episodeId: req.params.episodeId
+-    }
+-    const mediaProgressResponse = await req.user.createUpdateMediaProgressFromPayload(progressUpdatePayload)
+-    if (mediaProgressResponse.error) {
+-      return res.status(mediaProgressResponse.statusCode || 400).send(mediaProgressResponse.error)
+-    }
+-
+-    SocketAuthority.clientEmitter(req.user.id, 'user_updated', req.user.toOldJSONForBrowser())
+-    res.sendStatus(200)
+-  }
+-
+-  /**
+-   * PATCH: /api/me/progress/batch/update
+-   * TODO: Update to use mediaItemId and mediaItemType
+-   *
+-   * @param {RequestWithUser} req
+-   * @param {Response} res
+-   */
++    const payload = { ...req.body, libraryItemId: req.params.libraryItemId, episodeId: req.params.episodeId }
++    const result = await req.user.createUpdateMediaProgressFromPayload(payload, { kind: 'replace', revision: payload.progressRevision })
++    if (result.error) return res.sendStatus(result.statusCode || 400)
++    if (!result.applied) return res.status(409).json({
++      progressRevision: result.revision, progressSnapshot: await req.user.readProgressSnapshot()
++    })
++
++    await this.playbackSessionManager.revokeProgressSessions(req.user.id, result.mediaItemId, result.epoch)
++    const progress = await req.user.readProgressSnapshot()
++    SocketAuthority.clientEmitter(req.user.id, 'user_updated', { ...req.user.toOldJSONForBrowser(), ...progress })
++    res.json({ progressRevision: result.revision, progressSnapshot: progress })
++  }
++
+   async batchUpdateMediaProgress(req, res) {
+-    const itemProgressPayloads = req.body
+-    if (!itemProgressPayloads?.length) {
+-      return res.status(400).send('Missing request payload')
+-    }
+-
+-    let hasUpdated = false
+-    for (const itemProgress of itemProgressPayloads) {
+-      const mediaProgressResponse = await req.user.createUpdateMediaProgressFromPayload(itemProgress)
+-      if (mediaProgressResponse.error) {
+-        Logger.error(`[MeController] batchUpdateMediaProgress: ${mediaProgressResponse.error}`)
++    if (!Array.isArray(req.body) || !req.body.length || req.body.length > 1000) return res.sendStatus(400)
++
++    const results = []
++    for (const payload of req.body) {
++      if (!payload || typeof payload.libraryItemId !== 'string') {
++        results.push({ status: 400 })
+         continue
+-      } else {
+-        hasUpdated = true
+       }
+-    }
+-
+-    if (hasUpdated) {
+-      SocketAuthority.clientEmitter(req.user.id, 'user_updated', req.user.toOldJSONForBrowser())
+-    }
+-
+-    res.sendStatus(200)
++      const result = await req.user.createUpdateMediaProgressFromPayload(payload, { kind: 'replace', revision: payload.progressRevision })
++      if (result.applied) await this.playbackSessionManager.revokeProgressSessions(req.user.id, result.mediaItemId, result.epoch)
++      results.push({
++        libraryItemId: payload.libraryItemId,
++        status: result.applied ? 200 : result.statusCode || 409,
++        progressRevision: result.revision
++      })
++    }
++
++    const progress = await req.user.readProgressSnapshot()
++    if (results.some(({ status }) => status === 200)) {
++      SocketAuthority.clientEmitter(req.user.id, 'user_updated', { ...req.user.toOldJSONForBrowser(), ...progress })
++    }
++    res.status(results.every(({ status }) => status === 200) ? 200 : 409).json({ results, progressSnapshot: progress })
+   }
+
+   /**
+--- a/server/controllers/SessionController.js
++++ b/server/controllers/SessionController.js
+@@ -151,7 +151,9 @@
+    * @param {Response} res
+    */
+   async getOpenSession(req, res) {
+-    const libraryItem = await Database.libraryItemModel.getExpandedById(req.playbackSession.libraryItemId)
++    if (req.user.id !== req.playbackSession.userId) return res.sendStatus(403)
++    const libraryItem = await this.playbackSessionManager.authorizedLibraryItem(req.playbackSession)
++    if (!libraryItem || !(await this.playbackSessionManager.isCurrentSession(req.playbackSession))) return res.sendStatus(404)
+     const sessionForClient = req.playbackSession.toJSONForClient(libraryItem)
+     res.json(sessionForClient)
+   }
+@@ -164,8 +166,21 @@
+    * @param {RequestWithUser} req
+    * @param {Response} res
+    */
+-  sync(req, res) {
+-    this.playbackSessionManager.syncSessionRequest(req.user, req.playbackSession, req.body, res)
++  async sync(req, res, next) {
++    try {
++      await this.playbackSessionManager.syncSessionRequest(req.user, req.playbackSession, req.body, res)
++    } catch (error) {
++      next(error)
++    }
++  }
++
++  async heartbeat(req, res, next) {
++    try {
++      const status = await this.playbackSessionManager.heartbeat(req.user, req.playbackSession, req.body?.epoch)
++      res.sendStatus(status)
++    } catch (error) {
++      next(error)
++    }
+   }
+
+   /**
+@@ -176,10 +191,22 @@
+    * @param {RequestWithUser} req
+    * @param {Response} res
+    */
+-  close(req, res) {
+-    let syncData = req.body
+-    if (syncData && !Object.keys(syncData).length) syncData = null
+-    this.playbackSessionManager.closeSessionRequest(req.user, req.playbackSession, syncData, res)
++  async close(req, res, next) {
++    try {
++      await this.playbackSessionManager.closeSessionRequest(req.user, req.playbackSession, req.body, res)
++    } catch (error) {
++      next(error)
++    }
++  }
++
++  async stopOpenSession(req, res, next) {
++    if (!req.user.isAdminOrUp) return res.sendStatus(403)
++    try {
++      await this.playbackSessionManager.closeSession(req.user, req.playbackSession)
++      res.sendStatus(200)
++    } catch (error) {
++      next(error)
++    }
+   }
+
+   /**
+@@ -252,8 +279,12 @@
+    * @param {RequestWithUser} req
+    * @param {Response} res
+    */
+-  syncLocal(req, res) {
+-    this.playbackSessionManager.syncLocalSessionRequest(req, res)
++  async syncLocal(req, res, next) {
++    try {
++      await this.playbackSessionManager.syncLocalSessionRequest(req, res)
++    } catch (error) {
++      next(error)
++    }
+   }
+
+   /**
+@@ -264,8 +295,12 @@
+    * @param {RequestWithUser} req
+    * @param {Response} res
+    */
+-  syncLocalSessions(req, res) {
+-    this.playbackSessionManager.syncLocalSessionsRequest(req, res)
++  async syncLocalSessions(req, res, next) {
++    try {
++      await this.playbackSessionManager.syncLocalSessionsRequest(req, res)
++    } catch (error) {
++      next(error)
++    }
+   }
+
+   /**
+@@ -280,7 +315,7 @@
+   async getTrack(req, res) {
+     const audioTrackIndex = toNumber(req.params.index, null)
+     if (audioTrackIndex === null) {
+-      Logger.error(`[SessionController] Invalid audio track index "${req.params.index}"`)
++      Logger.warn('[SessionController] Invalid audio track index')
+       return res.sendStatus(400)
+     }
+
+@@ -301,19 +336,20 @@
+       return res.sendStatus(404)
+     }
+
+-    const user = await Database.userModel.getUserById(playbackSession.userId)
+-    const item = await Database.libraryItemModel.getExpandedById(playbackSession.libraryItemId)
+-    if (!user?.isActive || !item?.media || !user.checkCanAccessLibraryItem(item)) return res.sendStatus(404)
++    if (!(await this.playbackSessionManager.authorizedLibraryItem(playbackSession)) ||
++        !(await this.playbackSessionManager.isCurrentSession(playbackSession))) {
++      await this.playbackSessionManager.removeSession(playbackSession.id)
++      return res.sendStatus(404)
++    }
+
+     // Redirect transcode requests to the HLS router
+     // Handles bug introduced in android v0.10.0-beta where transcode requests are made to this endpoint
+     if (playbackSession.playMethod === PlayMethod.TRANSCODE && audioTrack.contentUrl) {
+-      Logger.debug(`[SessionController] Redirecting transcode request to "${audioTrack.contentUrl}"`)
+       return res.redirect(audioTrack.contentUrl)
+     }
+
+     const mediaPath = await inspectStoredPath(audioTrack.metadata?.path, 'file')
+-    if (!mediaPath) return res.sendStatus(404)
++    if (!mediaPath || !playbackSession.lease.track(res)) return res.sendStatus(404)
+     res.set('Cache-Control', 'no-store')
+
+     // Express does not set the correct mimetype for m4b files so use our defined mimetypes if available
+--- a/server/controllers/UserController.js
++++ b/server/controllers/UserController.js
+@@ -344,6 +344,7 @@
+       }
+
+       await user.save()
++      await this.playbackSessionManager.recheckUserSessions(user.id)
+       SocketAuthority.clientEmitter(req.user.id, 'user_updated', user.toOldJSONForBrowser())
+     }
+
+@@ -398,6 +399,7 @@
+     Logger.info(`[UserController] Updated ${sessionsUpdated} playback sessions to remove user id`)
+
+     const userJson = user.toOldJSONForBrowser()
++    await this.playbackSessionManager.revokeUserSessions(user.id)
+     await user.destroy()
+     SocketAuthority.adminEmitter('user_removed', userJson)
+     res.json({
+--- a/server/managers/PlaybackSessionManager.js
++++ b/server/managers/PlaybackSessionManager.js
+@@ -1,4 +1,6 @@
+-const uuidv4 = require('uuid').v4
++const { validate: isUUID, v5: uuidv5 } = require('uuid')
++const PlaybackLease = require('../playback-lease.cjs')
++const { readProgressOrder, withProgressOrder } = require('../progress-order.cjs')
+ const Path = require('path')
+ const { inspectStoredPath } = require('../utils/dopameLibraryPaths')
+ const serverVersion = require('../../package.json').version
+@@ -21,8 +23,6 @@
+   constructor() {
+     this.StreamsPath = Path.join(global.MetadataPath, 'streams')
+
+-    this.oldPlaybackSessionMap = {} // TODO: Remove after updated mobile versions
+-
+     /** @type {PlaybackSession[]} */
+     this.sessions = []
+   }
+@@ -34,10 +34,10 @@
+    * @returns {PlaybackSession}
+    */
+   getSession(sessionId) {
+-    return this.sessions.find((s) => s.id === sessionId)
++    return this.sessions.find((s) => s.id === sessionId && s.lease.active)
+   }
+   getUserSession(userId) {
+-    return this.sessions.find((s) => s.userId === userId)
++    return this.sessions.find((s) => s.userId === userId && s.lease.active)
+   }
+   getStream(sessionId) {
+     const session = this.getSession(sessionId)
+@@ -80,7 +80,7 @@
+    */
+   async startSessionRequest(req, res, episodeId) {
+     const deviceInfo = await this.getDeviceInfo(req, req.body?.deviceInfo)
+-    Logger.debug(`[PlaybackSessionManager] startSessionRequest for device ${deviceInfo.deviceDescription}`)
++    Logger.debug('[PlaybackSessionManager] Opening playback session')
+     const { libraryItem, body: options } = req
+     const session = await this.startSession(req.user, deviceInfo, libraryItem, episodeId, options)
+     if (!session) return res.sendStatus(404)
+@@ -94,22 +94,67 @@
+    * @param {*} payload
+    * @param {import('express').Response} res
+    */
+-  async syncSessionRequest(user, session, payload, res) {
+-    if (await this.syncSession(user, session, payload)) {
+-      res.sendStatus(200)
+-    } else {
+-      res.sendStatus(500)
+-    }
++  async syncSessionRequest(user, session, payload, res, kind = 'sync') {
++    if (session.userId !== user.id) return res.sendStatus(403)
++    const result = await this.syncSession(user, session, payload, kind)
++    if (result.status !== 200) return res.sendStatus(result.status)
++    res.json({ progressRevision: result.revision, duplicate: result.duplicate, mediaProgress: result.mediaProgress })
++  }
++
++  progressKey(session) {
++    return { userId: session.userId, itemId: session.episodeId || session.bookId }
++  }
++
++  async authorizedLibraryItem(session) {
++    if (!session.lease.active) return null
++    const user = await Database.userModel.findByPk(session.userId)
++    const item = await Database.libraryItemModel.getExpandedById(session.libraryItemId)
++    if (!user?.isActive || !item?.media || !user.checkCanAccessLibraryItem(item)) return null
++    if (session.episodeId && !item.media.podcastEpisodes?.some((episode) => episode.id === session.episodeId)) return null
++    return item
++  }
++
++  async isCurrentSession(session) {
++    if (!session.lease.active) return false
++    const order = await readProgressOrder(Database.sequelize, this.progressKey(session))
++    return session.lease.active && order.sessionId === session.id && order.epoch === session.progressEpoch
++  }
++
++  async heartbeat(user, session, epoch) {
++    if (session.userId !== user.id) return 403
++    if (epoch !== session.progressEpoch) return 409
++    if (!(await this.authorizedLibraryItem(session)) || !(await this.isCurrentSession(session))) {
++      await this.removeSession(session.id)
++      return 404
++    }
++    session.lease.renew()
++    return 204
++  }
++
++  async revokeProgressSessions(userId, itemId, epoch) {
++    await Promise.all(this.sessions
++      .filter((session) => session.userId === userId && (session.episodeId || session.bookId) === itemId && session.progressEpoch < epoch)
++      .map((session) => this.removeSession(session.id)))
++  }
++
++  async revokeUserSessions(userId) {
++    await Promise.all(this.sessions.filter((session) => session.userId === userId).map((session) => this.removeSession(session.id)))
++  }
++
++  async recheckUserSessions(userId) {
++    await Promise.all(this.sessions.filter((session) => session.userId === userId).map(async (session) => {
++      if (!(await this.authorizedLibraryItem(session))) await this.removeSession(session.id)
++    }))
+   }
+
+   async syncLocalSessionsRequest(req, res) {
+     const deviceInfo = await this.getDeviceInfo(req, req.body?.deviceInfo)
+     const user = req.user
+-    const sessions = req.body.sessions || []
++    const sessions = req.body?.sessions
++    if (!Array.isArray(sessions) || !sessions.length || sessions.length > 1000) return res.sendStatus(400)
+
+     const syncResults = []
+     for (const sessionJson of sessions) {
+-      Logger.info(`[PlaybackSessionManager] Syncing local session "${sessionJson.displayTitle}" (${sessionJson.id}) (updatedAt: ${sessionJson.updatedAt})`)
+       const result = await this.syncLocalSession(user, sessionJson, deviceInfo)
+       syncResults.push(result)
+     }
+@@ -126,153 +171,86 @@
+    * @param {*} deviceInfo
+    * @returns
+    */
+-  async syncLocalSession(user, sessionJson, deviceInfo) {
+-    // TODO: Combine libraryItem query with library query
+-    const libraryItem = await Database.libraryItemModel.getExpandedById(sessionJson.libraryItemId)
+-    const episode = sessionJson.episodeId && libraryItem && libraryItem.isPodcast ? libraryItem.media.podcastEpisodes.find((pe) => pe.id === sessionJson.episodeId) : null
+-    if (!libraryItem || (libraryItem.isPodcast && !episode)) {
+-      Logger.error(`[PlaybackSessionManager] syncLocalSession: Media item not found for session "${sessionJson.displayTitle}" (${sessionJson.id})`)
+-      return {
+-        id: sessionJson.id,
+-        success: false,
+-        error: 'Media item not found'
+-      }
+-    }
+-
++  async syncLocalSession(user, payload, deviceInfo) {
++    if (typeof payload?.id !== 'string' || payload.id.length > 128 ||
++        (!isUUID(payload.id) && !payload.id.startsWith('play_local_')) ||
++        typeof payload.libraryItemId !== 'string' ||
++        !Number.isFinite(payload.currentTime) || payload.currentTime < 0 ||
++        !Number.isFinite(payload.timeListening) || payload.timeListening < 0 ||
++        !Number.isFinite(payload.updatedAt) || payload.updatedAt <= 0) {
++      return { success: false, error: 'Invalid listening history' }
++    }
++
++    const libraryItem = await Database.libraryItemModel.getExpandedById(payload.libraryItemId)
++    if (!libraryItem?.media || !user.checkCanAccessLibraryItem(libraryItem)) return { success: false, error: 'Media item unavailable' }
++    const episodeId = payload.episodeId || null
++    if (libraryItem.isPodcast ? !libraryItem.media.podcastEpisodes.some((episode) => episode.id === episodeId) : Boolean(episodeId)) {
++      return { success: false, error: 'Media item unavailable' }
++    }
+     const library = await Database.libraryModel.findByPk(libraryItem.libraryId)
+-    if (!library) {
+-      Logger.error(`[PlaybackSessionManager] syncLocalSession: Library not found for session "${sessionJson.displayTitle}" (${sessionJson.id})`)
+-      return {
+-        id: sessionJson.id,
+-        success: false,
+-        error: 'Library not found'
+-      }
+-    }
+-
+-    sessionJson.userId = user.id
+-    sessionJson.serverVersion = serverVersion
+-
+-    // TODO: Temp update local playback session id to uuidv4 & library item/book/episode ids
+-    if (sessionJson.id?.startsWith('play_local_')) {
+-      if (!this.oldPlaybackSessionMap[sessionJson.id]) {
+-        const newSessionId = uuidv4()
+-        this.oldPlaybackSessionMap[sessionJson.id] = newSessionId
+-        sessionJson.id = newSessionId
++    if (!library) return { success: false, error: 'Media item unavailable' }
++
++    // Keep legacy imports stable across restarts without reusing another user's history identifier.
++    const id = uuidv5(`${user.id}:${payload.id}`, uuidv5.URL)
++    if (this.sessions.some((session) => session.userId === user.id && session.id === payload.id)) {
++      return { id, success: false, error: 'Listening history unavailable' }
++    }
++    const itemId = episodeId || libraryItem.media.id
++    const session = new PlaybackSession()
++    session.setData(libraryItem, user.id, typeof payload.mediaPlayer === 'string' ? payload.mediaPlayer.slice(0, 100) : 'local', deviceInfo, 0, episodeId)
++    session.id = id
++    session.currentTime = Math.min(payload.currentTime, session.duration || payload.currentTime)
++    session.timeListening = payload.timeListening
++    session.updatedAt = payload.updatedAt
++    session.startedAt = Number.isFinite(payload.startedAt) && payload.startedAt > 0 ? payload.startedAt : payload.updatedAt
++    const listenedDate = new Date(session.startedAt)
++    if (!Number.isFinite(listenedDate.valueOf()) || !Number.isFinite(new Date(session.updatedAt).valueOf())) return { id, success: false, error: 'Invalid listening dates' }
++    session.date = date.format(listenedDate, 'YYYY-MM-DD')
++    session.dayOfWeek = date.format(listenedDate, 'dddd')
++
++    const writeHistory = async (transaction) => {
++      let existing = await Database.playbackSessionModel.findByPk(id, { transaction })
++      if (!existing && isUUID(payload.id)) {
++        // Older clients may already have saved this UUID as their own history identity.
++        existing = await Database.playbackSessionModel.findOne({
++          where: { id: payload.id, userId: user.id, mediaItemId: itemId }, transaction
++        })
++        if (existing) session.id = existing.id
++      }
++      if (existing) {
++        if (existing.userId !== user.id || existing.mediaItemId !== itemId) return 'conflict'
++        if (existing.updatedAt.valueOf() >= session.updatedAt) return 'duplicate'
++        await Database.playbackSessionModel.updateFromOld(session, transaction)
+       } else {
+-        sessionJson.id = this.oldPlaybackSessionMap[sessionJson.id]
+-      }
+-    }
+-    if (sessionJson.libraryItemId !== libraryItem.id) {
+-      Logger.info(`[PlaybackSessionManager] Mapped old libraryItemId "${sessionJson.libraryItemId}" to ${libraryItem.id}`)
+-      sessionJson.libraryItemId = libraryItem.id
+-      sessionJson.bookId = episode ? null : libraryItem.media.id
+-    }
+-    if (!sessionJson.bookId && !episode) {
+-      sessionJson.bookId = libraryItem.media.id
+-    }
+-    if (episode && sessionJson.episodeId !== episode.id) {
+-      Logger.info(`[PlaybackSessionManager] Mapped old episodeId "${sessionJson.episodeId}" to ${episode.id}`)
+-      sessionJson.episodeId = episode.id
+-    }
+-    if (sessionJson.libraryId !== libraryItem.libraryId) {
+-      sessionJson.libraryId = libraryItem.libraryId
+-    }
+-
+-    let session = await Database.getPlaybackSession(sessionJson.id)
+-    if (!session) {
+-      // New session from local
+-      session = new PlaybackSession(sessionJson)
+-      session.deviceInfo = deviceInfo
+-
+-      if (session.mediaMetadata == null) {
+-        session.mediaMetadata = {}
+-      }
+-
+-      // Populate mediaMetadata with the current library items metadata for any keys not set by client
+-      const libraryItemMediaMetadata = libraryItem.media.oldMetadataToJSON()
+-      for (const key in libraryItemMediaMetadata) {
+-        if (session.mediaMetadata[key] === undefined) {
+-          session.mediaMetadata[key] = libraryItemMediaMetadata[key]
+-        }
+-      }
+-
+-      if (session.displayTitle == null || session.displayTitle === '') {
+-        session.displayTitle = libraryItem.title
+-      }
+-      if (session.displayAuthor == null || session.displayAuthor === '') {
+-        session.displayAuthor = libraryItem.authorNamesFirstLast
+-      }
+-      session.duration = libraryItem.media.getPlaybackDuration(sessionJson.episodeId)
+-
+-      Logger.debug(`[PlaybackSessionManager] Inserting new session for "${session.displayTitle}"`)
+-      await Database.createPlaybackSession(session)
+-    } else {
+-      session.currentTime = sessionJson.currentTime
+-      session.timeListening = sessionJson.timeListening
+-      session.updatedAt = sessionJson.updatedAt
+-
+-      let jsDate = new Date(sessionJson.updatedAt)
+-      if (isNaN(jsDate)) {
+-        jsDate = new Date()
+-      }
+-      session.date = date.format(jsDate, 'YYYY-MM-DD')
+-      session.dayOfWeek = date.format(jsDate, 'dddd')
+-
+-      Logger.debug(`[PlaybackSessionManager] Updated session for "${session.displayTitle}"`)
+-      await Database.updatePlaybackSession(session)
+-    }
+-
+-    const result = {
+-      id: session.id,
+-      success: true,
+-      progressSynced: false
+-    }
+-
+-    const mediaItemId = session.episodeId || libraryItem.media.id
+-    let userProgressForItem = user.getMediaProgress(mediaItemId)
+-    if (userProgressForItem) {
+-      if (userProgressForItem.updatedAt.valueOf() > session.updatedAt) {
+-        Logger.info(`[PlaybackSessionManager] Not updating progress for "${session.displayTitle}" because it has been updated more recently (${userProgressForItem.updatedAt.valueOf()} > ${session.updatedAt}) (incoming currentTime: ${session.currentTime}) (current currentTime: ${userProgressForItem.currentTime})`)
+-      } else {
+-        Logger.info(`[PlaybackSessionManager] Updating progress for "${session.displayTitle}" with current time ${session.currentTime} (previously ${userProgressForItem.currentTime})`)
+-        const updateResponse = await user.createUpdateMediaProgressFromPayload({
+-          libraryItemId: libraryItem.id,
+-          episodeId: session.episodeId,
+-          ...session.mediaProgressObject,
+-          markAsFinishedPercentComplete: library.librarySettings.markAsFinishedPercentComplete,
+-          markAsFinishedTimeRemaining: library.librarySettings.markAsFinishedTimeRemaining
+-        })
+-        result.progressSynced = !!updateResponse.mediaProgress
+-        if (result.progressSynced) {
+-          userProgressForItem = updateResponse.mediaProgress
+-        }
+-      }
+-    } else {
+-      Logger.info(`[PlaybackSessionManager] Creating new media progress for media item "${session.displayTitle}"`)
+-      const updateResponse = await user.createUpdateMediaProgressFromPayload({
+-        libraryItemId: libraryItem.id,
+-        episodeId: session.episodeId,
+-        ...session.mediaProgressObject,
+-        markAsFinishedPercentComplete: library.librarySettings.markAsFinishedPercentComplete,
+-        markAsFinishedTimeRemaining: library.librarySettings.markAsFinishedTimeRemaining
+-      })
+-      result.progressSynced = !!updateResponse.mediaProgress
+-      if (result.progressSynced) {
+-        userProgressForItem = updateResponse.mediaProgress
+-      }
+-    }
+-
+-    // Update user and emit socket event
+-    if (result.progressSynced) {
+-      SocketAuthority.clientEmitter(user.id, 'user_item_progress_updated', {
+-        id: userProgressForItem.id,
+-        sessionId: session.id,
+-        deviceDescription: session.deviceDescription,
+-        data: userProgressForItem.getOldMediaProgress()
+-      })
+-    }
+-
+-    return result
++        await Database.playbackSessionModel.createFromOld(session, transaction)
++      }
++      return null
++    }
++
++    const result = await user.createUpdateMediaProgressFromPayload({
++      libraryItemId: libraryItem.id,
++      episodeId,
++      ...session.mediaProgressObject,
++      markAsFinishedPercentComplete: library.librarySettings.markAsFinishedPercentComplete,
++      markAsFinishedTimeRemaining: library.librarySettings.markAsFinishedTimeRemaining
++    }, { kind: 'import', revision: payload.progressRevision }, writeHistory)
++    if (result.reason === 'conflict' || result.error) return { id, success: false, error: 'Listening history unavailable' }
++    if (result.applied) {
++      await this.revokeProgressSessions(user.id, itemId, result.epoch)
++      this.emitProgress(user.id, session, result.mediaProgress, result.revision)
++    }
++    return { id: session.id, success: true, progressSynced: Boolean(result.applied), progressRevision: result.revision }
++  }
++
++  emitProgress(userId, session, progress, progressRevision) {
++    const data = { ...progress.getOldMediaProgress(), progressRevision }
++    SocketAuthority.clientEmitter(userId, 'user_item_progress_updated', {
++      id: progress.id,
++      sessionId: session.id,
++      deviceDescription: session.deviceDescription,
++      data
++    })
++    return data
+   }
+
+   /**
+@@ -284,11 +262,7 @@
+     const deviceInfo = await this.getDeviceInfo(req, req.body?.deviceInfo)
+     const sessionJson = req.body
+     const result = await this.syncLocalSession(req.user, sessionJson, deviceInfo)
+-    if (result.error) {
+-      res.status(500).send(result.error)
+-    } else {
+-      res.sendStatus(200)
+-    }
++    res.status(result.success ? 200 : 400).json(result)
+   }
+
+   /**
+@@ -299,8 +273,7 @@
+    * @param {import('express').Response} res
+    */
+   async closeSessionRequest(user, session, syncData, res) {
+-    await this.closeSession(user, session, syncData)
+-    res.sendStatus(200)
++    await this.syncSessionRequest(user, session, syncData, res, 'close')
+   }
+
+   /**
+@@ -316,8 +289,8 @@
+     // Close any sessions already open for user and device
+     const userSessions = this.sessions.filter((playbackSession) => playbackSession.userId === user.id && playbackSession.deviceId === deviceInfo.id)
+     for (const session of userSessions) {
+-      Logger.info(`[PlaybackSessionManager] startSession: Closing open session "${session.displayTitle}" for user "${user.username}" (Device: ${session.deviceDescription})`)
+-      await this.closeSession(user, session, null)
++      Logger.debug('[PlaybackSessionManager] Replacing previous playback session')
++      await this.closeSession(user, session)
+     }
+
+     const trackList = libraryItem.getTrackList(episodeId)
+@@ -328,26 +301,27 @@
+     const mediaPlayer = options.mediaPlayer || 'unknown'
+
+     const mediaItemId = episodeId || libraryItem.media.id
+-    const userProgress = user.getMediaProgress(mediaItemId)
+-    let userStartTime = 0
+-    if (userProgress) {
+-      if (userProgress.isFinished) {
+-        Logger.info(`[PlaybackSessionManager] Starting session for user "${user.username}" and resetting progress for finished item "${libraryItem.media.title}"`)
+-        // Keep userStartTime as 0 so the client restarts the media
+-      } else {
+-        userStartTime = Number.parseFloat(userProgress.currentTime) || 0
+-      }
+-    }
+     const newPlaybackSession = new PlaybackSession()
+-    newPlaybackSession.setData(libraryItem, user.id, mediaPlayer, deviceInfo, userStartTime, episodeId)
++    newPlaybackSession.setData(libraryItem, user.id, mediaPlayer, deviceInfo, 0, episodeId)
++    const order = await withProgressOrder(Database.sequelize, this.progressKey(newPlaybackSession),
++      { kind: 'open', sessionId: newPlaybackSession.id }, async (transaction) => {
++        const saved = await Database.mediaProgressModel.findOne({ where: { userId: user.id, mediaItemId }, transaction })
++        return saved && !saved.isFinished ? Number.parseFloat(saved.currentTime) || 0 : 0
++      })
++    const userStartTime = order.value
++    newPlaybackSession.startTime = userStartTime
++    newPlaybackSession.currentTime = userStartTime
++    newPlaybackSession.progressEpoch = order.epoch
++    newPlaybackSession.progressRevision = order.revision
++    await this.revokeProgressSessions(user.id, mediaItemId, order.epoch)
+
+     let audioTracks = []
+     if (shouldDirectPlay) {
+-      Logger.debug(`[PlaybackSessionManager] "${user.username}" starting direct play session for item "${libraryItem.id}" (session started) (Device: ${newPlaybackSession.deviceDescription})`)
++      Logger.debug('[PlaybackSessionManager] Direct playback started')
+       audioTracks = trackList
+       newPlaybackSession.playMethod = PlayMethod.DIRECTPLAY
+     } else {
+-      Logger.debug(`[PlaybackSessionManager] "${user.username}" starting stream session for item "${libraryItem.id}" (Device: ${newPlaybackSession.deviceDescription})`)
++      Logger.debug('[PlaybackSessionManager] Transcoded playback started')
+       const stream = new Stream(newPlaybackSession.id, this.StreamsPath, user, libraryItem, episodeId, userStartTime)
+       await stream.generatePlaylist()
+       stream.start() // Start transcode
+@@ -357,12 +331,20 @@
+       newPlaybackSession.playMethod = PlayMethod.TRANSCODE
+
+       stream.on('closed', () => {
+-        Logger.debug(`[PlaybackSessionManager] Stream closed for session "${newPlaybackSession.id}" (Device: ${newPlaybackSession.deviceDescription})`)
++        Logger.debug('[PlaybackSessionManager] Stream closed')
+         newPlaybackSession.stream = null
+       })
+     }
+     newPlaybackSession.audioTracks = audioTracks
+
++    newPlaybackSession.lease = new PlaybackLease(() => {
++      this.removeSession(newPlaybackSession.id).catch(() => Logger.error('[PlaybackSessionManager] Could not expire playback session'))
++    })
++    if (!(await this.isCurrentSession(newPlaybackSession))) {
++      newPlaybackSession.lease.revoke()
++      if (newPlaybackSession.stream) await newPlaybackSession.stream.close()
++      return null
++    }
+     this.sessions.push(newPlaybackSession)
+     SocketAuthority.adminEmitter('user_stream_update', user.toJSONForPublic(this.sessions))
+
+@@ -376,89 +358,79 @@
+    * @param {*} syncData
+    * @returns {Promise<boolean>}
+    */
+-  async syncSession(user, session, syncData) {
+-    // TODO: Combine libraryItem query with library query
+-    const libraryItem = await Database.libraryItemModel.getExpandedById(session.libraryItemId)
+-    if (!libraryItem) {
+-      Logger.error(`[PlaybackSessionManager] syncSession Library Item not found "${session.libraryItemId}"`)
+-      return false
+-    }
+-
+-    const library = await Database.libraryModel.findByPk(libraryItem.libraryId)
+-    if (!library) {
+-      Logger.error(`[PlaybackSessionManager] syncSession Library not found "${libraryItem.libraryId}"`)
+-      return false
+-    }
+-
+-    session.currentTime = syncData.currentTime
+-    session.addListeningTime(syncData.timeListened)
+-    Logger.debug(`[PlaybackSessionManager] syncSession (Device: ${session.deviceDescription}) | Total Time Listened: ${session.timeListening}`)
+-
+-    const updateResponse = await user.createUpdateMediaProgressFromPayload({
+-      libraryItemId: libraryItem.id,
+-      episodeId: session.episodeId,
+-      // duration no longer required (v2.15.1) but used if available
+-      duration: syncData.duration || session.duration || 0,
+-      currentTime: syncData.currentTime,
+-      progress: session.progress,
+-      markAsFinishedTimeRemaining: library.librarySettings.markAsFinishedTimeRemaining,
+-      markAsFinishedPercentComplete: library.librarySettings.markAsFinishedPercentComplete
++  async syncSession(user, session, syncData, kind = 'sync') {
++    if (!Number.isSafeInteger(syncData?.epoch) || !Number.isSafeInteger(syncData?.seq) || syncData.seq < 1 ||
++        !Number.isFinite(syncData.currentTime) || syncData.currentTime < 0 ||
++        !Number.isFinite(syncData.timeListened) || syncData.timeListened < 0) return { status: 400 }
++
++    const pendingWrite = (session.pendingWrite || Promise.resolve()).catch(() => {}).then(async () => {
++      const libraryItem = await this.authorizedLibraryItem(session)
++      if (!libraryItem) {
++        await this.removeSession(session.id)
++        return { status: 404 }
++      }
++
++      const library = await Database.libraryModel.findByPk(libraryItem.libraryId)
++      if (!library || !session.lease.active) return { status: 404 }
++      const currentTime = Math.min(syncData.currentTime, session.duration || syncData.currentTime)
++      const result = await user.createUpdateMediaProgressFromPayload({
++        libraryItemId: libraryItem.id,
++        episodeId: session.episodeId,
++        duration: session.duration || 0,
++        currentTime,
++        progress: session.duration ? currentTime / session.duration : 0,
++        markAsFinishedTimeRemaining: library.librarySettings.markAsFinishedTimeRemaining,
++        markAsFinishedPercentComplete: library.librarySettings.markAsFinishedPercentComplete
++      }, { kind, sessionId: session.id, epoch: syncData.epoch, seq: syncData.seq },
++      () => session.lease.active ? null : 'expired')
++      if (!result.applied) return {
++        status: result.reason === 'duplicate' ? 200 : (result.statusCode || (result.reason === 'expired' ? 404 : 409)),
++        duplicate: result.reason === 'duplicate',
++        revision: result.revision
++      }
++
++      session.currentTime = currentTime
++      session.progressRevision = result.revision
++      session.addListeningTime(Math.min(90, syncData.timeListened))
++      if (kind === 'close') {
++        await this.removeSession(session.id)
++      } else {
++        if (session.lease.active && await this.isCurrentSession(session)) session.lease.renew()
++        await this.saveSession(session)
++      }
++      const mediaProgress = this.emitProgress(user.id, session, result.mediaProgress, result.revision)
++      return { status: 200, revision: result.revision, duplicate: false, mediaProgress }
+     })
+-    if (updateResponse.mediaProgress) {
+-      SocketAuthority.clientEmitter(user.id, 'user_item_progress_updated', {
+-        id: updateResponse.mediaProgress.id,
+-        sessionId: session.id,
+-        deviceDescription: session.deviceDescription,
+-        data: updateResponse.mediaProgress.getOldMediaProgress()
+-      })
+-    }
+-    this.saveSession(session)
+-
+-    return true
+-  }
+-
+-  /**
+-   *
+-   * @param {import('../models/User')} user
+-   * @param {*} session
+-   * @param {*} syncData
+-   * @returns
+-   */
+-  async closeSession(user, session, syncData = null) {
+-    if (syncData) {
+-      await this.syncSession(user, session, syncData)
+-    } else {
+-      await this.saveSession(session)
+-    }
+-    Logger.debug(`[PlaybackSessionManager] closeSession`)
++    session.pendingWrite = pendingWrite
++    return pendingWrite
++  }
++
++  async closeSession(user, session) {
++    await this.removeSession(session.id)
+     SocketAuthority.adminEmitter('user_stream_update', user.toJSONForPublic(this.sessions))
++  }
++
++  async saveSession(session) {
++    if (!session.timeListening) return
++    // The upsert also handles a concurrent explicit close or lease expiry.
++    await Database.createPlaybackSession(session)
++  }
++
++  /**
++   *
++   * @param {string} sessionId
++   */
++  async removeSession(sessionId) {
++    const session = this.sessions.find((candidate) => candidate.id === sessionId)
++    if (!session) return
++    this.sessions = this.sessions.filter((candidate) => candidate.id !== sessionId)
++    session.lease.revoke()
+     SocketAuthority.clientEmitter(session.userId, 'user_session_closed', session.id)
+-    return this.removeSession(session.id)
+-  }
+-
+-  saveSession(session) {
+-    if (!session.timeListening) return // Do not save a session with no listening time
+-
+-    if (session.lastSave) {
+-      return Database.updatePlaybackSession(session)
+-    } else {
+-      session.lastSave = Date.now()
+-      return Database.createPlaybackSession(session)
+-    }
+-  }
+-
+-  /**
+-   *
+-   * @param {string} sessionId
+-   */
+-  async removeSession(sessionId) {
+-    const session = this.sessions.find((s) => s.id === sessionId)
+-    if (!session) return
+-    if (session.stream) {
+-      await session.stream.close()
+-    }
+-    this.sessions = this.sessions.filter((s) => s.id !== sessionId)
+-    Logger.debug(`[PlaybackSessionManager] Removed session`)
++    await withProgressOrder(Database.sequelize, this.progressKey(session), {
++      kind: 'revoke', sessionId: session.id, epoch: session.progressEpoch
++    })
++    if (session.stream) await session.stream.close()
++    await this.saveSession(session)
+   }
+
+   /**
+--- a/server/models/MediaProgress.js
++++ b/server/models/MediaProgress.js
+@@ -187,7 +187,7 @@
+    * @param {import('./User').ProgressUpdatePayload} progressPayload
+    * @returns {Promise<MediaProgress>}
+    */
+-  async applyProgressUpdate(progressPayload) {
++  async applyProgressUpdate(progressPayload, transaction) {
+     if (!this.extraData) this.extraData = {}
+     if (progressPayload.isFinished !== undefined) {
+       if (progressPayload.isFinished && !this.isFinished) {
+@@ -247,19 +247,19 @@
+       this.finishedAt = null
+     }
+
+-    await this.save()
++    await this.save({ transaction })
+
+     // For local sync
+     if (progressPayload.lastUpdate) {
+       if (isNaN(new Date(progressPayload.lastUpdate))) {
+         Logger.warn(`[MediaProgress] Invalid date provided for lastUpdate: ${progressPayload.lastUpdate} (media item ${this.mediaItemId})`)
+       } else {
+-        const escapedDate = this.sequelize.escape(new Date(progressPayload.lastUpdate))
+-        Logger.info(`[MediaProgress] Manually setting updatedAt to ${escapedDate} (media item ${this.mediaItemId})`)
+-
+-        await this.sequelize.query(`UPDATE "mediaProgresses" SET "updatedAt" = ${escapedDate} WHERE "id" = '${this.id}'`)
+-
+-        await this.reload()
++        const updatedAt = new Date(progressPayload.lastUpdate)
++        await this.sequelize.query('UPDATE "mediaProgresses" SET "updatedAt" = :updatedAt WHERE "id" = :id', {
++          replacements: { updatedAt, id: this.id },
++          transaction
++        })
++        await this.reload({ transaction })
+       }
+     }
+
+--- a/server/models/PlaybackSession.js
++++ b/server/models/PlaybackSession.js
+@@ -115,20 +115,22 @@
+     })
+   }
+
+-  static createFromOld(oldPlaybackSession) {
++  static createFromOld(oldPlaybackSession, transaction) {
+     const playbackSession = this.getFromOld(oldPlaybackSession)
+     return this.upsert(playbackSession, {
+-      silent: true
+-    })
+-  }
+-
+-  static updateFromOld(oldPlaybackSession) {
++      silent: true,
++      transaction
++    })
++  }
++
++  static updateFromOld(oldPlaybackSession, transaction) {
+     const playbackSession = this.getFromOld(oldPlaybackSession)
+     return this.update(playbackSession, {
+       where: {
+         id: playbackSession.id
+       },
+-      silent: true
++      silent: true,
++      transaction
+     })
+   }
+
+--- a/server/models/User.js
++++ b/server/models/User.js
+@@ -1,3 +1,4 @@
++const { readUserProgressOrder, withProgressOrder } = require('../progress-order.cjs')
+ const uuidv4 = require('uuid').v4
+ const sequelize = require('sequelize')
+ const { LRUCache } = require('lru-cache')
+@@ -727,13 +728,30 @@
+    * @param {ProgressUpdatePayload} progressPayload
+    * @returns {Promise<{ mediaProgress: import('./MediaProgress'), error: [string], statusCode: [number] }>}
+    */
+-  async createUpdateMediaProgressFromPayload(progressPayload) {
++  async readProgressSnapshot() {
++    return this.sequelize.transaction(async (transaction) => {
++      const progress = await this.sequelize.models.mediaProgress.findAll({ where: { userId: this.id }, transaction })
++      const ordering = new Map((await readUserProgressOrder(this.sequelize, this.id, transaction)).map((row) => [row.itemId, row]))
++      const mediaProgress = progress.map((entry) => {
++        const observation = ordering.get(entry.mediaItemId)
++        ordering.delete(entry.mediaItemId)
++        return { ...entry.getOldMediaProgress(), progressRevision: observation?.revision || 0 }
++      })
++      const progressTombstones = [...ordering.values()]
++        .filter(({ libraryItemId, revision }) => libraryItemId && revision > 0)
++        .map(({ libraryItemId, episodeId, revision }) => ({ libraryItemId, episodeId, progressRevision: revision }))
++      return { userId: this.id, mediaProgress, progressTombstones }
++    })
++  }
++
++  async resolveMediaProgressTarget(progressPayload, transaction) {
+     /** @type {import('./MediaProgress')|null} */
+     let mediaProgress = null
+     let mediaItemId = null
+     let podcastId = null
+     if (progressPayload.episodeId) {
+       const podcastEpisode = await this.sequelize.models.podcastEpisode.findByPk(progressPayload.episodeId, {
++        transaction,
+         attributes: ['id', 'podcastId'],
+         include: [
+           {
+@@ -786,6 +804,7 @@
+       podcastId = podcastEpisode.podcastId
+     } else {
+       const libraryItem = await this.sequelize.models.libraryItem.findByPk(progressPayload.libraryItemId, {
++        transaction,
+         attributes: ['id', 'libraryId', 'mediaId', 'mediaType'],
+         include: {
+           model: this.sequelize.models.book,
+@@ -822,15 +841,57 @@
+       mediaProgress = libraryItem.media.mediaProgresses?.[0]
+     }
+
++    return { mediaProgress, mediaItemId, podcastId }
++  }
++
++  async createUpdateMediaProgressFromPayload(payload, event, beforeTransition) {
++    for (const key of ['currentTime', 'duration', 'progress', 'ebookProgress']) {
++      if (Object.hasOwn(payload, key) && (!Number.isFinite(payload[key]) || payload[key] < 0 ||
++          ((key === 'progress' || key === 'ebookProgress') && payload[key] > 1))) {
++        return { error: 'Invalid progress value', statusCode: 400 }
++      }
++    }
++    const target = await this.resolveMediaProgressTarget(payload)
++    if (target.error) return target
++    const key = { userId: this.id, itemId: target.mediaItemId }
++    const result = await withProgressOrder(this.sequelize, key, event,
++      async (transaction) => {
++        const current = await this.sequelize.models.mediaProgress.findOne({
++          where: { userId: this.id, mediaItemId: target.mediaItemId },
++          transaction
++        })
++        return this.storeMediaProgress(payload, { ...target, mediaProgress: current }, transaction)
++      },
++      (transaction) => this.sequelize.models.mediaProgress.count({
++        where: { userId: this.id, mediaItemId: target.mediaItemId },
++        transaction
++      }).then((count) => count > 0),
++      beforeTransition
++    )
++    if (result.value) {
++      this.mediaProgresses = [...this.mediaProgresses.filter((mp) => mp.id !== result.value.id), result.value]
++      userCache.maybeInvalidate(this)
++    }
++    return { ...result, mediaItemId: target.mediaItemId, mediaProgress: result.value }
++  }
++
++  async storeMediaProgress(payload, target, transaction) {
++    const progressPayload = {}
++    for (const key of ['libraryItemId', 'duration', 'currentTime', 'isFinished', 'hideFromContinueListening', 'ebookLocation',
++      'ebookProgress', 'finishedAt', 'createdAt', 'progress', 'lastUpdate',
++      'markAsFinishedTimeRemaining', 'markAsFinishedPercentComplete']) {
++      if (Object.hasOwn(payload, key)) progressPayload[key] = payload[key]
++    }
++    const { mediaItemId, podcastId } = target
++    let { mediaProgress } = target
+     if (mediaProgress) {
+-      mediaProgress = await mediaProgress.applyProgressUpdate(progressPayload)
+-      this.mediaProgresses = this.mediaProgresses.map((mp) => (mp.id === mediaProgress.id ? mediaProgress : mp))
++      mediaProgress = await mediaProgress.applyProgressUpdate(progressPayload, transaction)
+     } else {
+       const newMediaProgressPayload = {
+         userId: this.id,
+         mediaItemId,
+         podcastId,
+-        mediaItemType: progressPayload.episodeId ? 'podcastEpisode' : 'book',
++        mediaItemType: podcastId ? 'podcastEpisode' : 'book',
+         duration: isNullOrNaN(progressPayload.duration) ? 0 : Number(progressPayload.duration),
+         currentTime: isNullOrNaN(progressPayload.currentTime) ? 0 : Number(progressPayload.currentTime),
+         isFinished: !!progressPayload.isFinished,
+@@ -850,13 +911,14 @@
+       } else {
+         newMediaProgressPayload.finishedAt = null
+       }
+-      mediaProgress = await this.sequelize.models.mediaProgress.create(newMediaProgressPayload)
+-      this.mediaProgresses.push(mediaProgress)
+-    }
++      mediaProgress = await this.sequelize.models.mediaProgress.create(newMediaProgressPayload, { transaction })
++    }
++    return mediaProgress
++  }
++
++  forgetMediaProgress(mediaProgressId) {
++    this.mediaProgresses = this.mediaProgresses.filter((progress) => progress.id !== mediaProgressId)
+     userCache.maybeInvalidate(this)
+-    return {
+-      mediaProgress
+-    }
+   }
+
+   /**
+--- a/server/objects/PlaybackSession.js
++++ b/server/objects/PlaybackSession.js
+@@ -109,6 +109,8 @@
+       currentTime: this.currentTime,
+       startedAt: this.startedAt,
+       updatedAt: this.updatedAt,
++      progressEpoch: this.progressEpoch,
++      progressRevision: this.progressRevision,
+       audioTracks: this.audioTracks.map((at) => at.toJSON?.() || { ...at }),
+       libraryItem: libraryItem?.toOldJSONExpanded() || null,
+       coverAspectRatio: this.coverAspectRatio !== null ? this.coverAspectRatio : undefined // Used for share sessions
+--- a/server/routers/ApiRouter.js
++++ b/server/routers/ApiRouter.js
+@@ -179,6 +179,8 @@
+     this.router.get('/me/item/listening-sessions/:libraryItemId/:episodeId?', MeController.getItemListeningSessions.bind(this))
+     this.router.get('/me/listening-stats', MeController.getListeningStats.bind(this))
+     this.router.get('/me/progress/:id/remove-from-continue-listening', MeController.removeItemFromContinueListening.bind(this))
++    this.router.get('/me/progress-version/:libraryItemId/:episodeId?', MeController.getProgressVersion.bind(this))
++    this.router.get('/me/progress-version-by-id/:progressId', MeController.getProgressVersion.bind(this))
+     this.router.get('/me/progress/:id/:episodeId?', MeController.getMediaProgress.bind(this))
+     this.router.patch('/me/progress/batch/update', MeController.batchUpdateMediaProgress.bind(this))
+     this.router.patch('/me/progress/:libraryItemId/:episodeId?', MeController.createUpdateMediaProgress.bind(this))
+@@ -236,7 +238,9 @@
+     this.router.post('/session/local-all', SessionController.syncLocalSessions.bind(this))
+     // TODO: Update these endpoints because they are only for open playback sessions
+     this.router.get('/session/:id', SessionController.openSessionMiddleware.bind(this), SessionController.getOpenSession.bind(this))
++    this.router.post('/session/:id/heartbeat', SessionController.openSessionMiddleware.bind(this), SessionController.heartbeat.bind(this))
+     this.router.post('/session/:id/sync', SessionController.openSessionMiddleware.bind(this), SessionController.sync.bind(this))
++    this.router.post('/sessions/:id/stop', SessionController.openSessionMiddleware.bind(this), SessionController.stopOpenSession.bind(this))
+     this.router.post('/session/:id/close', SessionController.openSessionMiddleware.bind(this), SessionController.close.bind(this))
+
+     //

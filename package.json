@@ -1,14 +1,38 @@
 {
-  "name": "my-app",
+  "name": "audiobookshelf",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "acdev dev",
     "build": "acdev build",
-    "check": "acdev check"
+    "check": "acdev check",
+    "postinstall": "bun scripts/prepare.mjs && bun scripts/prepare-build.mjs",
+    "test": "bun test ./tests"
   },
   "devDependencies": {
-    "@acde/api": "https://pkgs.dopame.ai/acdev/0.1.3/acde-api-0.1.3.tar.gz"
+    "@acde/api": "https://dl.0x00.community/agentcomputer/acdev/1.2.3/acde-api-1.2.3.tar.gz"
   },
-  "packageManager": "bun@1.4.5"
+  "packageManager": "bun@1.4.5",
+  "dependencies": {
+    "axios": "0.27.2",
+    "cookie-parser": "1.4.6",
+    "express": "4.18.2",
+    "express-rate-limit": "7.5.1",
+    "express-session": "1.17.3",
+    "graceful-fs": "4.2.10",
+    "htmlparser2": "8.0.1",
+    "lru-cache": "10.0.3",
+    "node-unrar-js": "2.0.2",
+    "nodemailer": "6.9.13",
+    "openid-client": "5.6.1",
+    "p-throttle": "4.1.1",
+    "passport": "0.6.0",
+    "passport-jwt": "4.0.1",
+    "pg-hstore": "2.3.4",
+    "semver": "7.6.3",
+    "sequelize": "6.35.2",
+    "socket.io": "4.7.4",
+    "ssrf-req-filter": "1.1.0",
+    "xml2js": "0.5.0"
+  }
 }
