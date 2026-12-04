@@ -119,7 +119,7 @@ index 01970e0..cffd110 100644
        // Play next item in queue
        if (!this.playerQueueItems.length || !this.$store.state.playerQueueAutoPlay) {
 diff --git a/players/LocalAudioPlayer.js b/players/LocalAudioPlayer.js
-index c549392..5521fdd 100644
+index c549392..f425d23 100644
 --- a/players/LocalAudioPlayer.js
 +++ b/players/LocalAudioPlayer.js
 @@ -20,6 +20,9 @@ export default class LocalAudioPlayer extends EventEmitter {
@@ -145,7 +145,20 @@ index c549392..5521fdd 100644
 
      var mimeTypes = [
        'audio/flac',
-@@ -99,18 +102,68 @@ export default class LocalAudioPlayer extends EventEmitter {
+@@ -83,6 +86,12 @@ export default class LocalAudioPlayer extends EventEmitter {
+     this.emit('buffertimeUpdate', lastBufferTime)
+   }
+   evtEnded() {
++    // A queued end from before a seek or load does not own the current source.
++    if (this.studySeek || this.loadingTrack || this.player.seeking || this.player.ended === false) return
++    this.advanceAfterEnd()
++  }
++
++  advanceAfterEnd() {
+     if (this.currentTrackIndex < this.audioTracks.length - 1) {
+       console.log(`[LocalPlayer] Track ended - loading next track ${this.currentTrackIndex + 1}`)
+       // Has next track
+@@ -99,18 +108,76 @@ export default class LocalAudioPlayer extends EventEmitter {
      this.emit('error', error)
    }
    evtLoadedMetadata(data) {
@@ -204,8 +217,16 @@ index c549392..5521fdd 100644
 +    this.emit('studyseeked', pending.token, confirmedTime)
 +  }
 +
-+  cancelStudySeek(token) {
-+    if (this.studySeek?.token === token) this.studySeek = null
++  cancelStudySeek(token, recoverEnded = false) {
++    const pending = this.studySeek
++    if (pending?.token !== token) return
++    this.studySeek = null
++    // Recover a real nonfinal end only after a failed jump on that same source.
++    // Manual seeks and session changes own their own media transitions.
++    if (recoverEnded && !this.loadingTrack && this.player.ended === true &&
++      this.currentTrackIndex < this.audioTracks.length - 1 && this.matchesStudySource(pending)) {
++      this.advanceAfterEnd()
++    }
 +  }
 +
    evtTimeupdate() {
@@ -215,7 +236,7 @@ index c549392..5521fdd 100644
      if (this.player.paused) {
        this.emit('timeupdate', this.getCurrentTime())
      }
-@@ -126,6 +179,9 @@ export default class LocalAudioPlayer extends EventEmitter {
+@@ -126,6 +193,9 @@ export default class LocalAudioPlayer extends EventEmitter {
    set(libraryItem, tracks, isHlsTranscode, startTime, playWhenReady = false) {
      this.libraryItem = libraryItem
      this.audioTracks = tracks
@@ -225,7 +246,7 @@ index c549392..5521fdd 100644
      this.isHlsTranscode = isHlsTranscode
      this.playWhenReady = playWhenReady
      this.startTime = startTime
-@@ -219,6 +275,8 @@ export default class LocalAudioPlayer extends EventEmitter {
+@@ -219,6 +289,8 @@ export default class LocalAudioPlayer extends EventEmitter {
    loadCurrentTrack() {
      if (!this.currentTrack) return
      // When direct play track is loaded current time needs to be set
@@ -234,7 +255,7 @@ index c549392..5521fdd 100644
      this.trackStartTime = Math.max(0, this.startTime - (this.currentTrack.startOffset || 0))
      this.player.src = this.currentTrack.relativeContentUrl
      this.player.load()
-@@ -260,6 +318,12 @@ export default class LocalAudioPlayer extends EventEmitter {
+@@ -260,6 +332,12 @@ export default class LocalAudioPlayer extends EventEmitter {
      return this.player ? currentTrackOffset + this.player.currentTime : 0
    }
 
@@ -247,7 +268,7 @@ index c549392..5521fdd 100644
    getDuration() {
      if (!this.audioTracks.length) return 0
      var lastTrack = this.audioTracks[this.audioTracks.length - 1]
-@@ -272,15 +336,22 @@ export default class LocalAudioPlayer extends EventEmitter {
+@@ -272,15 +350,22 @@ export default class LocalAudioPlayer extends EventEmitter {
      this.player.playbackRate = playbackRate
    }
 
@@ -272,7 +293,7 @@ index c549392..5521fdd 100644
      } else {
        // Seeking Direct play
        if (time < this.currentTrack.startOffset || time >= this.currentTrack.startOffset + this.currentTrack.duration) {
-@@ -294,11 +365,18 @@ export default class LocalAudioPlayer extends EventEmitter {
+@@ -294,11 +379,18 @@ export default class LocalAudioPlayer extends EventEmitter {
              // audio player playing so play when track loads
              this.playWhenReady = true
            }
@@ -293,15 +314,16 @@ index c549392..5521fdd 100644
      }
    }
 diff --git a/players/PlayerHandler.js b/players/PlayerHandler.js
-index 471f35b..832de01 100644
+index 471f35b..c955c20 100644
 --- a/players/PlayerHandler.js
 +++ b/players/PlayerHandler.js
-@@ -29,6 +29,13 @@ export default class PlayerHandler {
+@@ -29,6 +29,14 @@ export default class PlayerHandler {
      this.closePending = null
      this.playInterval = null
      this.heartbeatInterval = null
 +    this.studyLoop = null
 +    this.studyProgressFloor = null
++    this.studyProgressCheckpoint = null
 +    this.lastConfirmedProgress = 0
 +    this.lastConfirmedProgressSequence = 0
 +    this.progressWrites = new Set()
@@ -310,7 +332,7 @@ index 471f35b..832de01 100644
    }
 
    get isCasting() {
-@@ -57,6 +64,111 @@ export default class PlayerHandler {
+@@ -57,6 +65,113 @@ export default class PlayerHandler {
      return this.ctx.$store.getters['user/getUserSetting']('jumpBackwardAmount')
    }
 
@@ -357,6 +379,7 @@ index 471f35b..832de01 100644
 +    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end - start < 2 || end > limit) return 'StudyLoopInvalidRange'
 +
 +    this.studyProgressFloor = this.studyResumeFloor
++    this.studyProgressCheckpoint = performance.now()
 +    this.studyLoop = { start, end, lastClock: time, entered: time >= start && time < end }
 +    this.studyPlaybackClock(time, this.playerPlaying)
 +    return null
@@ -365,6 +388,7 @@ index 471f35b..832de01 100644
 +  cancelStudyLoop(error = false) {
 +    if (!this.studyLoop) return
 +    this.studyLoop = null
++    this.studyProgressCheckpoint = null
 +    this.lastPlaybackClock = null
 +    this.naturalPlaybackProgress = null
 +    if (error) this.ctx.showStudyLoopFailure()
@@ -422,7 +446,7 @@ index 471f35b..832de01 100644
    setSessionId(sessionId) {
      this.currentSessionId = sessionId
      this.ctx.$store.commit('setPlaybackSessionId', sessionId)
-@@ -76,6 +188,8 @@ export default class PlayerHandler {
+@@ -76,6 +191,8 @@ export default class PlayerHandler {
    }
 
    switchPlayer(playWhenReady) {
@@ -431,7 +455,7 @@ index 471f35b..832de01 100644
      if (this.isCasting && !(this.player instanceof CastPlayer)) {
        console.log('[PlayerHandler] Switching to cast player')
 
-@@ -117,15 +231,22 @@ export default class PlayerHandler {
+@@ -117,15 +234,22 @@ export default class PlayerHandler {
    }
 
    setPlayerListeners() {
@@ -460,7 +484,7 @@ index 471f35b..832de01 100644
      // Switch to HLS stream on error
      if (!this.isCasting && this.player instanceof LocalAudioPlayer) {
        console.log(`[PlayerHandler] Audio player error switching to HLS stream`)
-@@ -135,6 +256,11 @@ export default class PlayerHandler {
+@@ -135,6 +259,11 @@ export default class PlayerHandler {
 
    playerFinished() {
      this.stopPlayInterval()
@@ -472,7 +496,22 @@ index 471f35b..832de01 100644
 
      var currentTime = this.player.getCurrentTime()
      this.ctx.setCurrentTime(currentTime)
-@@ -175,18 +301,23 @@ export default class PlayerHandler {
+@@ -163,30 +292,36 @@ export default class PlayerHandler {
+         this.ctx.setDuration(this.getDuration())
+       }
+       if (this.playerState !== 'LOADING') {
+-        this.ctx.setCurrentTime(this.player.getCurrentTime())
++        const time = this.pendingSeek?.study ? this.getCurrentTime() : this.player.getCurrentTime()
++        this.ctx.setCurrentTime(time)
+       }
+     }
+
+     this.ctx.setPlaying(this.playerState === 'PLAYING')
+     this.ctx.playerLoading = this.playerState === 'LOADING'
+-    if (wasPlaying && state === 'PAUSED' && !this.closePending) {
++    if (wasPlaying && state === 'PAUSED' && !this.closePending && !this.pendingSeek?.study) {
+       this.sendProgressSync(this.getCurrentTime())
+     }
    }
 
    playerTimeupdate(time) {
@@ -480,13 +519,14 @@ index 471f35b..832de01 100644
 +    this.ctx.setCurrentTime(this.pendingSeek?.from ?? this.pendingSeek?.target ?? time)
    }
 
-   clearPendingSeek() {
+-  clearPendingSeek() {
 -    if (this.pendingSeek) clearTimeout(this.pendingSeek.timer)
-+    if (this.pendingSeek) {
-+      clearTimeout(this.pendingSeek.timer)
-+      if (this.pendingSeek.study) this.player?.cancelStudySeek?.(this.pendingSeek.token)
-+    }
++  clearPendingSeek(recoverEnded = false) {
++    const pending = this.pendingSeek
      this.pendingSeek = null
++    if (!pending) return
++    clearTimeout(pending.timer)
++    if (pending.study) this.player?.cancelStudySeek?.(pending.token, recoverEnded)
    }
 
    finishSeek(time) {
@@ -498,7 +538,7 @@ index 471f35b..832de01 100644
      this.ctx.setCurrentTime(time)
      if (pending?.shouldSync && !this.closePending) this.sendProgressSync(time)
    }
-@@ -207,6 +338,8 @@ export default class PlayerHandler {
+@@ -207,6 +342,8 @@ export default class PlayerHandler {
    async prepare(forceTranscode = false) {
      const generation = ++this.prepareGeneration
      const oldSessionId = this.currentSessionId
@@ -507,7 +547,7 @@ index 471f35b..832de01 100644
      if (oldSessionId && !this.sessionExpired) await this.sendCloseSession()
      if (generation !== this.prepareGeneration) return
      this.setSessionId(null)
-@@ -250,6 +383,13 @@ export default class PlayerHandler {
+@@ -250,6 +387,13 @@ export default class PlayerHandler {
      this.failedProgressSyncs = 0
      this.progressEpoch = session.progressEpoch
      this.progressSequence = 0
@@ -521,7 +561,7 @@ index 471f35b..832de01 100644
      this.sessionExpired = false
      this.mediaReady = false
      this.clearPendingSeek()
-@@ -293,18 +433,28 @@ export default class PlayerHandler {
+@@ -293,18 +437,28 @@ export default class PlayerHandler {
      this.prepareGeneration++
      this.setSessionId(null)
      clearInterval(this.heartbeatInterval)
@@ -552,7 +592,7 @@ index 471f35b..832de01 100644
        this.player.resetStream(startTime)
      } else {
        console.warn('Stream reset ignored for a different session')
-@@ -317,6 +467,7 @@ export default class PlayerHandler {
+@@ -317,12 +471,14 @@ export default class PlayerHandler {
      let lastWrite = lastTick
      this.playInterval = setInterval(() => {
        if (!this.player) return
@@ -560,7 +600,21 @@ index 471f35b..832de01 100644
        const currentTime = this.getCurrentTime()
        this.ctx.setCurrentTime(currentTime)
        const now = performance.now()
-@@ -341,18 +492,28 @@ export default class PlayerHandler {
+       this.listeningTimeSinceSync += (now - lastTick) / 1000
+       lastTick = now
+-      if (now - lastWrite >= 5000 && !this.closePending) {
++      const checkpoint = this.studyProgressCheckpoint ?? lastWrite
++      if (now - checkpoint >= 5000 && !this.closePending) {
+         lastWrite = now
+         this.sendProgressSync(currentTime)
+       }
+@@ -336,23 +492,34 @@ export default class PlayerHandler {
+
+   async sendProgressSync(currentTime) {
+     if (this.closePending) return false
++    if (this.studyLoop) this.studyProgressCheckpoint = performance.now()
+     return this.writeProgress('sync', currentTime, 9000)
+   }
 
    async writeProgress(action, currentTime, timeout) {
      const sessionId = this.currentSessionId
@@ -590,7 +644,7 @@ index 471f35b..832de01 100644
          this.ctx.$store.commit('user/updateMediaProgress', { id: result.mediaProgress.id, data: result.mediaProgress })
        }
        if (this.currentSessionId === sessionId && this.progressSequence === seq) this.failedProgressSyncs = 0
-@@ -369,6 +530,8 @@ export default class PlayerHandler {
+@@ -369,6 +536,8 @@ export default class PlayerHandler {
        }
        // The server says this session cannot save. Closing the local player must still work.
        return action === 'close' && terminal
@@ -599,7 +653,7 @@ index 471f35b..832de01 100644
      }
    }
 
-@@ -386,6 +549,10 @@ export default class PlayerHandler {
+@@ -386,6 +555,10 @@ export default class PlayerHandler {
 
    markSessionUnavailable() {
      this.sessionExpired = true
@@ -610,7 +664,12 @@ index 471f35b..832de01 100644
      this.clearPendingSeek()
      this.stopPlayInterval()
      if (this.playerPlaying) this.player?.pause()
-@@ -418,7 +585,7 @@ export default class PlayerHandler {
+@@ -414,11 +587,12 @@ export default class PlayerHandler {
+   }
+
+   pause() {
++    if (this.pendingSeek?.study) this.sendProgressSync(this.getCurrentTime())
+     if (this.player) this.player.pause()
    }
 
    getCurrentTime() {
@@ -619,7 +678,7 @@ index 471f35b..832de01 100644
      if (!this.mediaReady) return this.startTime
      return this.player?.getCurrentTime() ?? 0
    }
-@@ -452,8 +619,31 @@ export default class PlayerHandler {
+@@ -452,8 +626,31 @@ export default class PlayerHandler {
      this.player.setPlaybackRate(playbackRate)
    }
 
@@ -631,8 +690,8 @@ index 471f35b..832de01 100644
 +      const pending = { target: time, from: studyLoop.lastClock, study: true, token: Symbol(), sessionId: this.currentSessionId }
 +      const fail = () => {
 +        if (this.pendingSeek !== pending) return
-+        this.clearPendingSeek()
 +        this.cancelStudyLoop(true)
++        this.clearPendingSeek(true)
 +      }
 +      pending.timer = setTimeout(fail, 5000)
 +      this.pendingSeek = pending
@@ -653,7 +712,7 @@ index 471f35b..832de01 100644
      const timer = setTimeout(() => this.finishSeek(this.player?.getCurrentTime()), 1500)
      this.pendingSeek = { target: time, shouldSync, timer }
 diff --git a/strings/en-us.json b/strings/en-us.json
-index d9d6325..aa36fcb 100644
+index d9d6325..f25ddb5 100644
 --- a/strings/en-us.json
 +++ b/strings/en-us.json
 @@ -1,4 +1,15 @@
@@ -665,7 +724,7 @@ index d9d6325..aa36fcb 100644
 +  "StudyLoopEndPosition": "B (seconds into book)",
 +  "StudyLoopMaxEnd": "Choose two positions at least 2 seconds apart. Latest B: {0} seconds.",
 +  "StudyLoopNotReady": "Wait for playback and any progress save to finish, then try again.",
-+  "StudyLoopFinished": "This book is marked finished. Start re-listening normally to start a new playback progress record.",
++  "StudyLoopFinished": "This book is marked finished. Start re-listening normally to update playback progress before using A–B loop.",
 +  "StudyLoopNearCompletion": "The saved or played position is near the completion threshold. A–B loop is unavailable at this position.",
 +  "StudyLoopInvalidRange": "Choose a valid interval at least 2 seconds long and before the book completion threshold.",
 +  "StudyLoopStoppedOnError": "A–B loop stopped because playback could not continue in the selected interval.",
@@ -673,7 +732,7 @@ index d9d6325..aa36fcb 100644
    "ButtonAddApiKey": "Add API Key",
    "ButtonAddChapters": "Add Chapters",
 diff --git a/strings/zh-cn.json b/strings/zh-cn.json
-index 82b76ff..4e98d53 100644
+index 82b76ff..7efdf82 100644
 --- a/strings/zh-cn.json
 +++ b/strings/zh-cn.json
 @@ -1,4 +1,15 @@
@@ -685,7 +744,7 @@ index 82b76ff..4e98d53 100644
 +  "StudyLoopEndPosition": "终点 B（全书秒数）",
 +  "StudyLoopMaxEnd": "起点和终点至少相隔 2 秒。B 最晚可设在第 {0} 秒。",
 +  "StudyLoopNotReady": "请等待播放器就绪和本次进度保存完成，再试一次。",
-+  "StudyLoopFinished": "本书已标为听完。请先正常开始重听，建立新的播放进度。",
++  "StudyLoopFinished": "本书已标为听完。请先正常开始重听，更新播放进度后再使用 A–B 循环。",
 +  "StudyLoopNearCompletion": "当前保存或已播放的位置接近完播阈值，暂时无法开启 A–B 循环。",
 +  "StudyLoopInvalidRange": "请选择至少 2 秒且位于全书完播阈值之前的区间。",
 +  "StudyLoopStoppedOnError": "无法在所选区间继续播放，A–B 循环已停止。",

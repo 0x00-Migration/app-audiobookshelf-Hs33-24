@@ -114,6 +114,7 @@ function fixture({ confirmed = 40, actual = confirmed, duration = 120, settings 
   handler.player = Object.assign(new LocalAudioPlayer(), {
     set() {},
     destroy() {},
+    pause() {},
     seek(time, playing) { seeks.push({ time, playing }) },
     getDuration: () => duration,
     getCurrentTime: () => observedTime ?? 0,
@@ -157,6 +158,7 @@ test('three real clock crossings rewind playback without independent progress wr
     }
     expect(f.writes).toEqual([])
     expect(await f.handler.sendProgressSync(8)).toBe(true)
+    f.handler.pause()
     f.handler.playerStateChange('PAUSED')
     expect(await f.handler.closePlayer()).toBe(true)
     expect(f.writes.map(({ data }) => [data.epoch, data.seq, data.currentTime])).toEqual([[2, 1, 40], [2, 2, 40], [2, 3, 40]])
@@ -281,6 +283,9 @@ test('native track loads and media seeking cannot be observed as a confirmed boo
 
 class MediaElement extends EventTarget {
   paused = true
+  ended = false
+  pauseOnLoad = false
+  deferSeek = false
   readyState = 0
   seeking = false
   src = ''
@@ -291,7 +296,7 @@ class MediaElement extends EventTarget {
   get currentTime() { return this.position }
   set currentTime(value) {
     if (value === this.position) return
-    this.position = value
+    if (!this.deferSeek) this.position = value
     this.seeking = true
   }
 
@@ -299,10 +304,13 @@ class MediaElement extends EventTarget {
   remove() {}
 
   load() {
+    const wasPlaying = !this.paused
     this.readyState = 0
     this.seeking = false
+    this.ended = false
     this.position = 0
     this.paused = true
+    if (wasPlaying && this.pauseOnLoad) this.dispatchEvent(new Event('pause'))
   }
 
   play() {
@@ -327,12 +335,18 @@ class MediaElement extends EventTarget {
   seeked(position) {
     this.position = position
     this.seeking = false
+    this.ended = false
     this.dispatchEvent(new Event('seeked'))
   }
 
   clock(position) {
     this.position = position
     this.dispatchEvent(new Event('timeupdate'))
+  }
+
+  end() {
+    this.ended = true
+    this.dispatchEvent(new Event('ended'))
   }
 }
 
@@ -353,6 +367,7 @@ function integratedFixture({ confirmed = 4 } = {}) {
   }
   const requests = []
   const warnings = []
+  const timestamps = []
   const handler = new IntegratedHandler({
     $store: {
       state: { globals: {}, libraries: { libraries: [{ id: 'library', settings: {} }] } },
@@ -367,7 +382,7 @@ function integratedFixture({ confirmed = 4 } = {}) {
       }
       return { mediaProgress: { id: 'progress', currentTime: data.currentTime } }
     } },
-    setCurrentTime() {},
+    setCurrentTime(time) { timestamps.push(time) },
     setDuration() {},
     setMediaSession() {},
     setPlaying() {},
@@ -378,12 +393,12 @@ function integratedFixture({ confirmed = 4 } = {}) {
   handler.getDeviceId = () => 'fixture'
   handler.prepareOpenSession(base, 2)
   native.loaded()
-  if (native.seeking) native.seeked(confirmed)
+  if (native.seeking) native.seeked(confirmed - handler.player.currentTrack.startOffset)
   native.play()
   handler.stopPlayInterval()
 
   return {
-    handler, native, book, requests, warnings, base,
+    handler, native, book, requests, warnings, timestamps, base,
     dispose() {
       handler.resetPlayer()
       if (originalDocument === undefined) delete globalThis.document
@@ -400,7 +415,7 @@ test('the real local adapter confirms a cross-track 2x loop only after the reque
     f.native.seeked(5.4) // an actual decoder landing before A by over 250 ms
     expect(f.handler.pendingSeek).toBeNull()
     f.native.clock(10)
-    f.native.dispatchEvent(new Event('ended')) // ordinary first-track boundary
+    f.native.end() // ordinary first-track boundary
     f.native.loaded()
     expect(f.handler.player.currentTrackIndex).toBe(1)
     f.native.clock(5.05) // B on the second track asks the adapter to load track zero
@@ -551,8 +566,9 @@ test('unexpected terminal playback and session loss never advance the queue or w
   const f = integratedFixture()
   try {
     expect(f.handler.startStudyLoop(8, 12)).toBeNull()
+    f.native.seeked(8)
     f.handler.player.currentTrackIndex = 1
-    f.native.dispatchEvent(new Event('ended'))
+    f.native.end()
     expect(f.handler.studyLoop).toBeNull()
     expect(f.handler.pendingSeek).toBeNull()
     expect(f.requests).toEqual([])
@@ -646,5 +662,123 @@ test('client completion margin survives real MediaProgress SQLite updates under 
     }
   } finally {
     await db.close()
+  }
+})
+
+test('queued ended while a same-track loop seek is pending cannot steal the next source transition', () => {
+  const f = integratedFixture()
+  try {
+    expect(f.handler.startStudyLoop(8, 19)).toBeNull()
+    f.native.seeked(8)
+    f.native.clock(19.5)
+    const pending = f.handler.pendingSeek
+    f.native.end() // race: nonfinal track ends while its A seek is running
+    expect(f.handler.player.currentTrackIndex).toBe(0)
+    expect(f.handler.pendingSeek).toBe(pending)
+    expect(f.handler.player.loadingTrack).toBe(false)
+
+    f.native.seeked(7.8)
+    expect(f.handler.pendingSeek).toBeNull()
+    f.native.dispatchEvent(new Event('ended')) // queued event after the decoder left EOF
+    expect(f.handler.player.currentTrackIndex).toBe(0)
+    expect(f.handler.studyLoop.lastClock).toBe(7.8)
+
+    f.handler.cancelStudyLoop()
+    f.native.end() // a genuine ordinary end still loads the following track
+    expect(f.handler.player.currentTrackIndex).toBe(1)
+    f.native.loaded()
+    expect(f.handler.player.loadingTrack).toBe(false)
+    expect(f.native.paused).toBe(false)
+    expect(f.warnings).toEqual([])
+  } finally {
+    f.dispose()
+  }
+})
+
+test('a failed study jump on a genuinely ended nonfinal source resumes the following track after timeout', async () => {
+  const f = integratedFixture()
+  try {
+    expect(f.handler.startStudyLoop(8, 19)).toBeNull()
+    f.native.seeked(8)
+    f.native.clock(19.8)
+    f.native.end()
+    expect(f.handler.player.currentTrackIndex).toBe(0)
+
+    await Bun.sleep(5100)
+    expect(f.handler.pendingSeek).toBeNull()
+    expect(f.handler.studyLoop).toBeNull()
+    expect(f.handler.player.currentTrackIndex).toBe(1)
+    expect(f.handler.player.studySeek).toBeNull()
+    f.native.loaded()
+    expect(f.handler.player.loadingTrack).toBe(false)
+    expect(f.native.paused).toBe(false)
+    expect(f.requests).toEqual([])
+    expect(f.warnings).toEqual(['loop failure'])
+  } finally {
+    f.dispose()
+  }
+}, 8000)
+
+test('cross-track load and synthetic pause preserve the held UI time and only explicit pause saves', () => {
+  const f = integratedFixture({ confirmed: 24 })
+  try {
+    expect(f.handler.startStudyLoop(18, 25)).toBeNull()
+    f.native.pauseOnLoad = true
+    f.native.deferSeek = true
+    const uiStart = f.timestamps.length
+    f.native.clock(5.2)
+    expect(f.handler.player.currentTrackIndex).toBe(0)
+    expect(f.native.currentTime).toBe(0)
+    expect(f.handler.pendingSeek.study).toBe(true)
+    f.native.loaded()
+    expect(f.native.currentTime).toBe(0)
+    expect(f.handler.pendingSeek.study).toBe(true)
+    const beforeConfirmation = f.timestamps.slice(uiStart)
+    expect(beforeConfirmation.length).toBeGreaterThanOrEqual(3)
+    expect(beforeConfirmation.every((time) => time === 25.2)).toBe(true)
+    expect(f.requests).toEqual([])
+
+    f.handler.pause()
+    expect(f.requests.map(({ path, data }) => [path, data.currentTime])).toEqual([['/api/session/original-session/sync', 24]])
+    f.native.seeked(17.8)
+    expect(f.timestamps.at(-1)).toBe(17.8)
+    expect(f.requests).toHaveLength(1)
+  } finally {
+    f.dispose()
+  }
+})
+
+test('repeated native track starts do not reset the five-second loop progress checkpoint', () => {
+  const f = integratedFixture()
+  const systemPerformance = globalThis.performance
+  const systemSetInterval = globalThis.setInterval
+  let now = 1000
+  let playbackTick
+  globalThis.performance = { now: () => now }
+  globalThis.setInterval = (callback, delay, ...args) => {
+    if (delay !== 1000) return systemSetInterval(callback, delay, ...args)
+    playbackTick = callback
+    return systemSetInterval(() => {}, delay)
+  }
+  try {
+    expect(f.handler.startStudyLoop(18, 25)).toBeNull()
+    f.native.seeked(18)
+    now = 3100
+    f.native.clock(19.8)
+    f.native.end()
+    f.native.loaded() // normal forward track load resets the interval, not the loop checkpoint
+    now = 4900
+    f.native.clock(5.15)
+    f.native.loaded() // loop seek back across the same track boundary
+    f.native.seeked(17.7)
+    now = 6300
+    playbackTick()
+    expect(f.requests.map(({ path, data }) => [path, data.currentTime])).toEqual([
+      ['/api/session/original-session/sync', 19.8]
+    ])
+  } finally {
+    globalThis.performance = systemPerformance
+    globalThis.setInterval = systemSetInterval
+    f.dispose()
   }
 })
