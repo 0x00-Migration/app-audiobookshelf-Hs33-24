@@ -542,6 +542,19 @@ def verify_logout_cookie_contract(client, account, data, credentials):
             return {'auth_method': 'local'}
         return {'auth_method': 'local', 'refresh_token': cookie}
 
+    def refresh(label, cookie, expected=200):
+        headers, body = client.request(label, 'POST', '/auth/refresh', expected=expected,
+                                       headers={'Cookie': f'refresh_token={cookie}'}, authenticated=False)
+        if expected == 200:
+            cookies = response_cookies(headers)
+            check('refresh_token' in cookies and cookies['refresh_token'].value,
+                  f'{label} did not set the current refresh cookie')
+            current = cookies['refresh_token'].value
+            access = json.loads(body)['user']['accessToken']
+            check(isinstance(access, str) and access, f'{label} did not return an access token')
+            credentials.extend([current, access])
+            return current
+
     unknown = secrets.token_urlsafe(32)
     credentials.append(unknown)
     with contextlib.closing(sqlite3.connect(database)) as connection:
@@ -604,6 +617,42 @@ def verify_logout_cookie_contract(client, account, data, credentials):
                   'A successful retry revoked the wrong refresh sessions')
             print(f'PASS {route}: SQLite rejection returned 500, browser cookies and DB state stayed intact, '
                   'and a retry using the same cookie jar returned 200 with the expected revocation scope.')
+
+        _, sibling = login_for_logout(client, account, credentials)
+        other_sessions = session_count()
+        _, previous = login_for_logout(client, account, credentials)
+        current = refresh('Rotate the session refresh cookie', previous)
+        check(current != previous and has_session(current), 'Refresh did not rotate the persisted cookie')
+        check(refresh('Retry refresh with the previous cookie within its grace period', previous) == current,
+              'A previous cookie within grace did not identify the same current session')
+        logout('/logout', 'Single-device logout with the previous cookie within grace', browser(previous))
+        check(not has_session(current) and has_session(sibling) and session_count() == other_sessions,
+              'Single-device logout with a previous cookie left the rotated session or removed another session')
+        refresh('The rotated current cookie cannot refresh after logout', current, expected=401)
+        refresh('The previous cookie cannot refresh after logout', previous, expected=401)
+        sibling = refresh('Another login can still refresh after single-device logout', sibling)
+        check(has_session(sibling), 'A sibling login lost its persisted refresh session')
+        print('PASS /logout rotation: the previous cookie inside grace revoked its session only; '
+              'both old and current cookies received 401 on refresh, and the sibling could still refresh.')
+
+        _, previous = login_for_logout(client, account, credentials)
+        current = refresh('Rotate a second synthetic session', previous)
+        check(current != previous and has_session(current), 'Second refresh did not rotate the persisted cookie')
+        with connection:
+            updated = connection.execute(
+                'UPDATE sessions SET lastRefreshTokenExpiresAt = ? WHERE refreshToken = ? AND lastRefreshToken = ?',
+                ('2000-01-01 00:00:00 +00:00', current, previous))
+            check(updated.rowcount == 1, 'Could not expire only the synthetic rotation grace period')
+        refresh('Reject the previous cookie outside the grace period', previous, expected=401)
+        logout('/logout', 'Idempotent single-device logout with a cookie outside grace', browser(previous))
+        check(has_session(current) and has_session(sibling) and session_count() == other_sessions + 1,
+              'A cookie outside grace revoked a valid login session')
+        current = refresh('The valid current cookie can still refresh outside grace', current)
+        logout('/logout', 'Close the second synthetic session with its current cookie', browser(current))
+        check(not has_session(current) and has_session(sibling) and session_count() == other_sessions,
+              'Current-cookie logout did not retain its single-session semantics')
+        print('PASS /logout rotation boundary: the previous cookie outside grace left the current login intact; '
+              'its current cookie refreshed and could then log out normally.')
 
 
 def verify_logout_ends_read(client, item, account, sample, credentials):

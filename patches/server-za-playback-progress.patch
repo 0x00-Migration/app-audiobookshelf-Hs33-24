@@ -40,7 +40,7 @@
 +        // The refresh token may alternatively be sent in a header.
 +        const refreshToken = req.cookies.refresh_token || req.headers['x-refresh-token']
 +        const allDevices = req.query.allDevices === '1'
-+        let userId = await this.tokenManager.getSessionUserIdForRefreshToken(refreshToken) || req.user?.id
++        let userId = (await this.tokenManager.findActiveSessionForRefreshToken(refreshToken))?.userId || req.user?.id
 +        if (!userId) {
 +          const bearerToken = ExtractJwt.fromAuthHeaderAsBearerToken()(req)
 +          const payload = bearerToken && TokenManager.validateAccessToken(bearerToken)
@@ -143,7 +143,7 @@
 
 -  /**
 -   * Destroy all JWT sessions for the user that owns this refresh token
-+  async getSessionUserIdForRefreshToken(refreshToken, transaction) {
++  async findActiveSessionForRefreshToken(refreshToken, transaction) {
 +    if (typeof refreshToken !== 'string' || !refreshToken) return null
 +    let decoded
 +    try {
@@ -155,7 +155,7 @@
 +
 +    const now = new Date()
 +    const session = await Database.sessionModel.findOne({
-+      attributes: ['userId'],
++      attributes: ['id', 'userId'],
 +      where: {
 +        userId: decoded.userId,
 +        expiresAt: { [Op.gt]: now },
@@ -172,7 +172,7 @@
 +      where: { id: session.userId, isActive: true },
 +      transaction
 +    })
-+    return user?.id || null
++    return user ? session : null
 +  }
 +
 +  /**
@@ -190,9 +190,9 @@
 +    if (typeof refreshToken !== 'string' || !refreshToken) return
 +
 +    await Database.sequelize.transaction({ type: Transaction.TYPES.IMMEDIATE }, async transaction => {
-+      const userId = await this.getSessionUserIdForRefreshToken(refreshToken, transaction)
++      const session = await this.findActiveSessionForRefreshToken(refreshToken, transaction)
 +      // Stale cookies may clean up only their own unrotated session.
-+      await Database.sessionModel.destroy({ where: userId ? { userId } : { refreshToken }, transaction })
++      await Database.sessionModel.destroy({ where: session ? { userId: session.userId } : { refreshToken }, transaction })
      })
 -    if (!session) return
 -
@@ -201,6 +201,26 @@
    }
 
    /**
+@@ -529,13 +557,17 @@
+    * @returns {Promise<boolean>}
+    */
+   async invalidateRefreshToken(refreshToken) {
+-    if (!refreshToken) {
++    if (typeof refreshToken !== 'string' || !refreshToken) {
+       Logger.error(`[TokenManager] No refresh token provided to invalidate`)
+       return false
+     }
+
+     try {
+-      const numDeleted = await Database.sessionModel.destroy({ where: { refreshToken: refreshToken } })
++      const numDeleted = await Database.sequelize.transaction({ type: Transaction.TYPES.IMMEDIATE }, async transaction => {
++        const session = await this.findActiveSessionForRefreshToken(refreshToken, transaction)
++        // Either valid alias identifies the same row. Outside grace only a matching current cookie may be cleaned up.
++        return Database.sessionModel.destroy({ where: session ? { id: session.id } : { refreshToken }, transaction })
++      })
+       Logger.info(`[TokenManager] Refresh token invalidated, ${numDeleted} sessions deleted`)
+       return true
+     } catch (error) {
 --- a/server/controllers/MeController.js
 +++ b/server/controllers/MeController.js
 @@ -1,3 +1,4 @@
