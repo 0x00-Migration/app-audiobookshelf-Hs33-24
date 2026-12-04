@@ -151,7 +151,14 @@ function openPrivateDirectory(input, { allowLegacyMode = false } = {}) {
     let protectedAncestor = false
     let fd = openSync(current, DIR_FLAGS)
     try {
-      assertDirectory(ensureCurrent(fd, current), uid, false, false)
+      const anchor = ensureCurrent(fd, current)
+      // A private bwrap mount namespace can map its read-only "/" to the
+      // overflow UID. Only this non-writable kernel root is an exception.
+      if (Number(anchor.uid) === 65534 && !bits(anchor, 0o222)) {
+        if (!anchor.isDirectory()) throw unavailable()
+      } else {
+        assertDirectory(anchor, uid, false, false)
+      }
       for (const [index, part] of parts.entries()) {
         const last = index === parts.length - 1
         const child = openAt(fd, part, DIR_FLAGS)
