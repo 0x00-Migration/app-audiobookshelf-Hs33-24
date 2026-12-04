@@ -13,6 +13,7 @@ import secrets
 import shutil
 import signal
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -495,16 +496,100 @@ def verify_media_lease(client, item, credentials):
                    expected=404, headers=request_headers, authenticated=False)
 
 
-def verify_logout_ends_read(client, item, account, sample, credentials):
-    headers, body = client.request('Log in for logout regression', 'POST', '/login', authenticated=False,
-                                   body=json.dumps(account).encode(), headers={'Content-Type': 'application/json'})
-    client.token = json.loads(body)['user']['accessToken']
+def response_cookies(headers):
     cookies = SimpleCookie()
     for value in headers.get('set-cookie', '').splitlines():
         cookies.load(value)
+    return cookies
+
+
+def login_for_logout(client, account, credentials):
+    headers, body = client.request('Log in for logout regression', 'POST', '/login', authenticated=False,
+                                   body=json.dumps(account).encode(), headers={'Content-Type': 'application/json'})
+    token = json.loads(body)['user']['accessToken']
+    cookies = response_cookies(headers)
     check('refresh_token' in cookies, 'A desktop login must send an actual refresh cookie for logout')
     cookie = cookies['refresh_token'].value
-    credentials.extend([client.token, cookie])
+    credentials.extend([token, cookie])
+    return token, cookie
+
+
+def verify_logout_cookie_contract(client, account, data, credentials):
+    database = data / 'config' / 'absdatabase.sqlite'
+    check(database.is_file(), 'Packaged backend did not create its SQLite database')
+
+    def logout(route, label, cookie=None, expected=200):
+        headers = {'Cookie': 'auth_method=local'}
+        if cookie is not None:
+            headers['Cookie'] += f'; refresh_token={cookie}'
+        response, body = client.request(label, 'POST', route, expected=expected,
+                                        headers=headers, authenticated=False)
+        if expected == 200:
+            cookies = response_cookies(response)
+            for name in ('refresh_token', 'auth_method'):
+                check(name in cookies and not cookies[name].value and cookies[name]['expires'],
+                      f'{label} did not expire its authentication cookies')
+            check(json.loads(body) == {'redirect_url': None}, f'{label} returned an unexpected logout response')
+
+    unknown = secrets.token_urlsafe(32)
+    credentials.append(unknown)
+    with contextlib.closing(sqlite3.connect(database)) as connection:
+        def has_session(cookie):
+            row, = connection.execute('SELECT COUNT(*) FROM sessions WHERE refreshToken = ?', (cookie,)).fetchone()
+            return row == 1
+
+        def session_count():
+            row, = connection.execute('SELECT COUNT(*) FROM sessions').fetchone()
+            return row
+
+        for route in ('/logout', '/logout?allDevices=1'):
+            # A sibling refresh session distinguishes a single-device logout from allDevices.
+            _, sibling = login_for_logout(client, account, credentials)
+            original_count = session_count()
+            logout(route, 'Logout without a refresh cookie')
+            logout(route, 'Logout with an unknown refresh cookie', unknown)
+            check(has_session(sibling) and session_count() == original_count,
+                  'Logout without a matching refresh cookie changed existing sessions')
+
+            _, cookie = login_for_logout(client, account, credentials)
+            check(has_session(cookie), 'New login did not persist a refresh session')
+            with connection:
+                updated = connection.execute(
+                    'UPDATE sessions SET expiresAt = ? WHERE refreshToken = ?', ('2000-01-01 00:00:00 +00:00', cookie))
+                check(updated.rowcount == 1, 'Could not expire the synthetic refresh session')
+
+            logout(route, 'Logout with an expired refresh session', cookie)
+            check(not has_session(cookie), 'Logout did not delete the expired refresh session')
+            remaining_count = original_count if route == '/logout' else 0
+            check(session_count() == remaining_count, 'Logout revoked the wrong number of sessions')
+            logout(route, 'Repeat logout with a revoked refresh cookie', cookie)
+            check(session_count() == remaining_count, 'Repeat logout changed existing sessions')
+
+            _, cookie = login_for_logout(client, account, credentials)
+            check(has_session(cookie), 'New login did not persist a refresh session for the failure test')
+            with connection:
+                connection.execute("""
+                    CREATE TRIGGER smoke_logout_delete_failure BEFORE DELETE ON sessions
+                    BEGIN
+                      SELECT RAISE(ABORT, 'synthetic logout storage failure');
+                    END
+                """)
+            try:
+                logout(route, 'Logout when SQLite rejects session deletion', cookie, expected=500)
+                check(has_session(cookie) and session_count() == remaining_count + 1,
+                      'Failed logout unexpectedly removed a refresh session')
+            finally:
+                with connection:
+                    connection.execute('DROP TRIGGER smoke_logout_delete_failure')
+            logout(route, 'Retry logout after restoring SQLite session writes', cookie)
+            check(not has_session(cookie) and session_count() == remaining_count,
+                  'A successful retry revoked the wrong refresh sessions')
+            print(f'PASS {route}: absent, unknown, expired and revoked cookies returned 200; '
+                  'SQLite rejection returned 500 with no deletion and retry returned 200.')
+
+
+def verify_logout_ends_read(client, item, account, sample, credentials):
+    client.token, cookie = login_for_logout(client, account, credentials)
     playback = start_playback(client, item)
     session = identifier(playback['id'])
     credentials.append(session)
@@ -647,7 +732,7 @@ def verify_logs(data, credentials):
 
 
 def smoke(source, bun, sample, timeout, scratch_root, book_writes=False, verify_m1=False, verify_order=False,
-          verify_expiry=False):
+          verify_expiry=False, verify_logout=False):
     account = {'username': 'm0-smoke', 'password': secrets.token_urlsafe(32)}
     credentials = [account['password']]
     library_path = 'm1-primary' if verify_m1 else '.'
@@ -715,6 +800,10 @@ def smoke(source, bun, sample, timeout, scratch_root, book_writes=False, verify_
             records = libraries(client)
             check(isinstance(records, list) and len(records) == 1 and library_record(records[0], library_path) == ids,
                   'The same private library and folder did not persist after restart')
+            if verify_logout or verify_m1:
+                verify_logout_cookie_contract(client, account, scratch / 'data', credentials)
+                login(client, account)
+                credentials.append(client.token)
             if sample:
                 if verify_m1:
                     verify_upload_limits_and_abort(client, ids, scratch / 'data')
@@ -762,6 +851,8 @@ def main():
                         help='Also check M1 sign-in, corrupt upload cleanup, metadata rescan and repeat collection additions')
     parser.add_argument('--verify-playback-order', action='store_true',
                         help='Also check transactional rewind, late writes, restart and reset with an audio sample longer than 75 seconds')
+    parser.add_argument('--verify-logout', action='store_true',
+                        help='Verify logout cookie idempotency and SQLite failure handling without a media sample')
     parser.add_argument('--verify-lease-expiry', action='store_true',
                         help='With playback ordering, wait out the real 90-second media lease and check Range cannot renew it')
     parser.add_argument('--timeout', type=float, default=45, help='Maximum seconds per startup or scan')
@@ -778,7 +869,8 @@ def main():
         bun = shutil.which(args.bun)
         check(bun, 'Provide an installed Bun executable with --bun')
         smoke(args.package.resolve(), str(Path(bun).resolve()), args.sample, args.timeout, args.scratch_root.resolve(),
-              args.verify_book_writes or args.verify_m1, args.verify_m1, args.verify_playback_order, args.verify_lease_expiry)
+              args.verify_book_writes or args.verify_m1, args.verify_m1, args.verify_playback_order, args.verify_lease_expiry,
+              args.verify_logout)
     except SmokeError as error:
         print(f'M0 package smoke failed: {error}', file=sys.stderr)
         return 1
@@ -793,6 +885,8 @@ def main():
         print('PASS: edited the original book title and author, created a collection with it, and read both back after restart.')
     if args.verify_m1:
         print('PASS: rejected invalid sign-in, corrupt and oversized media, cleaned interrupted uploads, preserved metadata on rescan and prevented duplicate collection members.')
+    if args.verify_logout or args.verify_m1:
+        print('PASS: no-cookie, unknown, expired and revoked logout cleared cookies in both modes; failed SQLite deletes returned 500 and retries revoked the sessions.')
     if args.verify_playback_order:
         print('PASS: confirmed ordered progress, restart invalidation, deletion tombstones, logout and library-access revocation.')
     if args.verify_lease_expiry:

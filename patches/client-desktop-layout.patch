@@ -45,11 +45,11 @@
 -  <div v-if="streamLibraryItem" id="mediaPlayerContainer" class="w-full fixed bottom-0 left-0 right-0 h-48 lg:h-40 z-50 bg-primary px-2 lg:px-4 pb-1 lg:pb-4 pt-2">
 -    <div class="absolute left-2 top-2 lg:left-4 cursor-pointer">
 +  <div v-if="streamLibraryItem" id="mediaPlayerContainer" class="w-full fixed bottom-0 left-0 right-0 z-50 bg-primary px-2 lg:px-4 pb-1 lg:pb-4 pt-2">
-+    <div class="player-cover-frame absolute left-2 top-2 lg:left-4 cursor-pointer" :style="{ width: bookCoverWidth + 'px', height: bookCoverWidth * coverAspectRatio + 'px' }">
++    <div class="player-cover-frame absolute left-2 top-2 lg:left-4 cursor-pointer" :style="{ '--player-cover-width': bookCoverWidth + 'px', '--player-cover-height': bookCoverWidth * coverAspectRatio + 'px' }">
        <covers-book-cover expand-on-click :library-item="streamLibraryItem" :width="bookCoverWidth" :book-cover-aspect-ratio="coverAspectRatio" />
      </div>
      <div class="flex items-start mb-6 lg:mb-0" :class="isSquareCover ? 'pl-18 sm:pl-24' : 'pl-12 sm:pl-16'">
-@@ -568,6 +568,12 @@
+@@ -568,6 +568,14 @@
 
  <style>
  #mediaPlayerContainer {
@@ -58,6 +58,8 @@
  }
 +
 +.player-cover-frame {
++  width: var(--player-cover-width);
++  height: var(--player-cover-height);
 +  overflow: hidden;
 +  z-index: 0;
 +}
@@ -129,3 +131,45 @@
  .item-cover-size {
    width: var(--item-cover-width);
    height: var(--item-cover-height);
+--- a/components/covers/BookCover.vue
++++ b/components/covers/BookCover.vue
+@@ -1,5 +1,5 @@
+ <template>
+-  <div class="relative rounded-xs overflow-hidden" :style="{ height: height + 'px', width: width + 'px', maxWidth: width + 'px', minWidth: width + 'px' }">
++  <div class="book-cover-size relative rounded-xs overflow-hidden" :style="{ '--cover-width': width + 'px', '--cover-height': height + 'px' }">
+     <div class="w-full h-full relative bg-bg">
+       <div v-show="showCoverBg" class="absolute top-0 left-0 w-full h-full overflow-hidden rounded-xs bg-primary">
+         <div class="absolute cover-bg" ref="coverBg" />
+@@ -176,3 +176,12 @@
+ }
+ </script>
+
++
++<style scoped>
++.book-cover-size {
++  width: var(--cover-width);
++  height: var(--cover-height);
++  min-width: var(--cover-width);
++  max-width: var(--cover-width);
++}
++</style>
+--- a/components/covers/CollectionCover.vue
++++ b/components/covers/CollectionCover.vue
+@@ -1,5 +1,5 @@
+ <template>
+-  <div class="relative rounded-xs overflow-hidden" :style="{ width: width + 'px', height: height + 'px' }">
++  <div class="collection-cover-size relative rounded-xs overflow-hidden" :style="{ '--cover-width': width + 'px', '--cover-height': height + 'px' }">
+     <!-- <div class="absolute top-0 left-0 w-full h-full rounded-xs overflow-hidden z-10">
+       <div class="w-full h-full border border-white/10" />
+     </div> -->
+@@ -63,3 +63,10 @@
+   mounted() {}
+ }
+ </script>
++
++<style scoped>
++.collection-cover-size {
++  width: var(--cover-width);
++  height: var(--cover-height);
++}
++</style>
