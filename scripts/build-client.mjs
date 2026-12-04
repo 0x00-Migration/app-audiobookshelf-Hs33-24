@@ -11,7 +11,7 @@ const output = join(buildRoot, 'client')
 const nodeVersion = '24.22.3'
 const npmVersion = '11.19.1'
 const clientLockHash = '25d10d7e00b12e914a95180e2c2f36afd1f18db4dc0f756db136a32193ef2e5a'
-const clientPatches = ['client-folders.patch', 'client-request-errors.patch', 'client-playback-progress.patch', 'client-desktop-tables.patch', 'client-desktop-layout.patch']
+const clientPatches = ['client-folders.patch', 'client-request-errors.patch', 'client-playback-progress.patch', 'client-desktop-tables.patch', 'client-desktop-layout.patch', 'client-study-loop.patch']
 
 async function entryAt(path) {
   try {
