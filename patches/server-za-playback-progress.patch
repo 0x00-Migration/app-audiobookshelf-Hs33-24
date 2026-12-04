@@ -29,7 +29,22 @@
        userDefaultLibraryId: user.getDefaultLibraryId(libraryIds),
        serverSettings: Database.serverSettings.toJSONForBrowser(),
        ereaderDevices: Database.emailSettings.getEReaderDevices(user),
-@@ -329,15 +339,7 @@
+@@ -319,25 +329,18 @@
+    */
+   async initAuthRoutes(router) {
+     // Local strategy login route (takes username and password)
+-    router.post('/login', this.authRateLimiter, passport.authenticate('local'), async (req, res) => {
++    router.post('/login', this.authRateLimiter, passport.authenticate('local'), (req, res) => {
+       // Check if mobile app wants refresh token in response
+       const returnTokens = req.headers['x-return-tokens'] === 'true'
+-
+-      const userResponse = await this.handleLoginSuccess(req, res, returnTokens)
+-      res.json(userResponse)
++      this.handleLoginSuccess(req, res, returnTokens).then(result => res.json(result)).catch(() => {
++        Logger.error('[Auth] Login could not complete')
++        if (!res.headersSent) res.sendStatus(500)
++      })
+     })
 
      // Refresh token route
      router.post('/auth/refresh', this.authRateLimiter, async (req, res) => {
@@ -46,7 +61,19 @@
 
        if (!refreshToken) {
          Logger.error(`[Auth] Failed to refresh token. No refresh token provided`)
-@@ -484,43 +486,54 @@
+@@ -452,7 +455,10 @@
+         return passport.authenticate('openid-client', { redirect_uri: req.session[sessionKey].sso_redirect_uri }, passportCallback(req, res, next))(req, res, next)
+       },
+       // on a successfull login: read the cookies and react like the client requested (callback or json)
+-      this.handleLoginSuccessBasedOnCookie.bind(this)
++      (req, res) => this.handleLoginSuccessBasedOnCookie(req, res).catch(() => {
++        Logger.error('[Auth] OpenID login could not complete')
++        if (!res.headersSent) res.sendStatus(500)
++      })
+     )
+
+     /**
+@@ -484,43 +490,45 @@
       * Use ?allDevices=1 to destroy every session for this user instead of just the current one
       */
      router.post('/logout', async (req, res) => {
@@ -70,31 +97,7 @@
 -      req.logout((err) => {
 -        if (err) {
 -          res.sendStatus(500)
-+      try {
-+        const { refreshToken, browserCookie } = readRefreshCredential(req)
-+        const allDevices = req.query.allDevices === '1'
-+        let keepBrowserSession = this.tokenManager.shouldKeepBrowserSession(null, refreshToken, browserCookie)
-+        let userId = (await this.tokenManager.findActiveSessionForRefreshToken(refreshToken))?.userId
-+        if (!userId && !keepBrowserSession) userId = req.user?.id
-+        if (!userId && !keepBrowserSession) {
-+          const bearerToken = ExtractJwt.fromAuthHeaderAsBearerToken()(req)
-+          const payload = bearerToken && TokenManager.validateAccessToken(bearerToken)
-+          if (payload) {
-+            const bearerUser = await new Promise((resolve, reject) => {
-+              this.tokenManager.jwtAuthCheck(payload, (error, user) => error ? reject(error) : resolve(user)).catch(reject)
-+            })
-+            userId = bearerUser?.id
-+          }
-+        }
-+        if (userId) await this.onLogout?.(userId)
-+
-+        if (allDevices || refreshToken) {
-+          const revocation = allDevices
-+            ? await this.tokenManager.invalidateAllSessionsForRefreshToken(refreshToken, browserCookie)
-+            : await this.tokenManager.invalidateRefreshToken(refreshToken, browserCookie)
-+          if (!revocation) return res.sendStatus(500)
-+          keepBrowserSession = revocation.keepBrowserSession
-         } else {
+-        } else {
 -          const authMethod = req.cookies.auth_method
 -
 -          res.clearCookie('auth_method')
@@ -104,14 +107,29 @@
 -          if (authMethod === 'openid' || authMethod === 'openid-mobile') {
 -            logoutUrl = this.oidcAuthStrategy.getEndSessionUrl(req, req.cookies.openid_id_token, authMethod)
 -            res.clearCookie('openid_id_token')
--          }
++      try {
++        const { refreshToken, browserCookie } = readRefreshCredential(req)
++        const allDevices = req.query.allDevices === '1'
++        let bearer
++        if (!refreshToken) {
++          const bearerToken = ExtractJwt.fromAuthHeaderAsBearerToken()(req)
++          const payload = bearerToken && TokenManager.validateAccessToken(bearerToken)
++          if (payload) {
++            bearer = await new Promise((resolve, reject) => {
++              this.tokenManager.jwtAuthCheck(payload, (error, user, authInfo) => {
++                if (error) return reject(error)
++                resolve(user ? { userId: user.id, authInfo: authInfo || {} } : null)
++              }).catch(reject)
++            })
+           }
 -
 -          // Tell the user agent (browser) to redirect to the authentification provider's logout URL
 -          // (or redirect_url: null if we don't have one)
 -          res.send({ redirect_url: logoutUrl })
-+          Logger.info('[Auth] logout: No refresh token on request')
          }
 -      })
++        const revoke = () => this.tokenManager.revokeLogin({ refreshToken, browserCookie, bearer, allDevices })
++        const { keepBrowserSession } = await (this.onLogout ? this.onLogout(revoke) : revoke())
 +
 +        // A distinct browser cookie can belong to a different login.
 +        if (keepBrowserSession) return res.send({ redirect_url: null })
@@ -147,7 +165,7 @@
      this.backupManager = new BackupManager()
      this.abMergeManager = new AbMergeManager()
      this.playbackSessionManager = new PlaybackSessionManager()
-+    this.auth.onLogout = (userId) => this.playbackSessionManager.revokeUserSessions(userId)
++    this.auth.onLogout = (revoke) => this.playbackSessionManager.revokePlaybackLogins(revoke)
      this.podcastManager = new PodcastManager()
      this.audioMetadataManager = new AudioMetadataMangaer()
      this.cronManager = new CronManager(this.podcastManager, this.playbackSessionManager)
@@ -175,7 +193,91 @@
  const uuid = require('uuid')
 
  const Database = require('../Database')
-@@ -205,9 +205,10 @@
+@@ -81,7 +81,27 @@
+   static isBearerAccessTokenPayload(decoded) {
+     if (!decoded?.userId) return false
+     if (decoded.type === 'refresh') return false
+-    return true
++    return TokenManager.hasValidLoginClaim(decoded)
++  }
++
++  static hasValidLoginClaim(payload) {
++    return !Object.hasOwn(payload, 'absLoginSessionId') ||
++      (payload.type === 'access' && typeof payload.absLoginSessionId === 'string' && uuid.validate(payload.absLoginSessionId))
++  }
++
++  static playbackAuthInfo(payload) {
++    if (payload.type !== 'access') return {}
++    if (payload.absLoginSessionId) return { loginSessionId: payload.absLoginSessionId }
++    if (typeof payload.jti === 'string' && uuid.validate(payload.jti)) return { legacyAccessId: payload.jti }
++    return {}
++  }
++
++  static findActiveLogin(userId, loginSessionId, transaction, now = new Date()) {
++    return Database.sessionModel.findOne({
++      attributes: ['id', 'userId'],
++      where: { id: loginSessionId, userId, expiresAt: { [Op.gt]: now } },
++      transaction
++    })
+   }
+
+   /**
+@@ -130,22 +150,15 @@
+    * @param {{ id:string, username:string }} user
+    * @returns {string}
+    */
+-  generateTempAccessToken(user) {
+-    const payload = {
++  generateTempAccessToken(user, loginSessionId) {
++    if (!uuid.validate(loginSessionId)) throw new Error('Invalid login session identifier')
++    return jwt.sign({
+       userId: user.id,
+       username: user.username,
+       jti: uuid.v4(),
+-      type: 'access'
+-    }
+-    const options = {
+-      expiresIn: this.AccessTokenExpiry
+-    }
+-    try {
+-      return jwt.sign(payload, TokenManager.TokenSecret, options)
+-    } catch (error) {
+-      Logger.error(`[TokenManager] Error generating access token for user ${user.id}: ${error}`)
+-      return null
+-    }
++      type: 'access',
++      absLoginSessionId: loginSessionId
++    }, TokenManager.TokenSecret, { expiresIn: this.AccessTokenExpiry })
+   }
+
+   /**
+@@ -182,19 +195,15 @@
+   async createTokensAndSession(user, req) {
+     const ipAddress = requestIp.getClientIp(req)
+     const userAgent = req.headers['user-agent']
+-    const accessToken = this.generateTempAccessToken(user)
+     const refreshToken = this.generateRefreshToken(user)
+-
+-    // Calculate expiration time for the refresh token
++    if (!refreshToken) throw new Error('Could not issue login credentials')
+     const expiresAt = new Date(Date.now() + this.RefreshTokenExpiry * 1000)
+
+-    const session = await Database.sessionModel.createSession(user.id, ipAddress, userAgent, refreshToken, expiresAt)
+-
+-    return {
+-      accessToken,
+-      refreshToken,
+-      session
+-    }
++    return Database.sequelize.transaction({ type: Transaction.TYPES.IMMEDIATE }, async transaction => {
++      const session = await Database.sessionModel.createSession(user.id, ipAddress, userAgent, refreshToken, expiresAt, transaction)
++      const accessToken = this.generateTempAccessToken(user, session.id)
++      return { accessToken, refreshToken, session }
++    })
+   }
+
+   /**
+@@ -205,12 +214,14 @@
     * @param {import('express').Request} req
     * @param {import('express').Response} res
     * @param {boolean} gracePeriod - whether to use the grace period
@@ -185,9 +287,14 @@
 -  async rotateTokensForSession(session, user, req, res, gracePeriod = true) {
 +  async rotateTokensForSession(session, user, req, res, gracePeriod = true, updateCookie = true) {
      const previousRefreshToken = session.refreshToken
-     const newAccessToken = this.generateTempAccessToken(user)
+-    const newAccessToken = this.generateTempAccessToken(user)
++    const newAccessToken = this.generateTempAccessToken(user, session.id)
      let newRefreshToken = this.generateRefreshToken(user)
-@@ -237,7 +238,8 @@
++    if (!newRefreshToken) throw new Error('Could not rotate login credentials')
+     const newExpiresAt = new Date(Date.now() + this.RefreshTokenExpiry * 1000)
+
+     let lastRefreshToken = null
+@@ -237,7 +248,8 @@
        {
          where: {
            id: session.id,
@@ -197,7 +304,7 @@
          }
        }
      )
-@@ -245,7 +247,10 @@
+@@ -245,7 +257,10 @@
      if (numUpdated === 0) {
        Logger.debug(`[TokenManager] Race condition in rotateTokensForSession for user ${user.id}, getting new token`)
 
@@ -209,7 +316,7 @@
 
        newRefreshToken = updatedSession.refreshToken
        session.refreshToken = updatedSession.refreshToken
-@@ -259,8 +264,7 @@
+@@ -259,8 +274,7 @@
        session.lastRefreshTokenExpiresAt = lastRefreshTokenExpiresAt
      }
 
@@ -219,7 +326,27 @@
 
      return {
        accessToken: newAccessToken,
-@@ -359,9 +363,10 @@
+@@ -275,6 +289,8 @@
+    * @param {Function} done - passportjs callback
+    */
+   async jwtAuthCheck(jwt_payload, done) {
++    if (!jwt_payload || !TokenManager.hasValidLoginClaim(jwt_payload)) return done(null, null)
++
+     if (jwt_payload.type === 'api') {
+       // Api key based authentication
+       const apiKey = await Database.apiKeyModel.getById(jwt_payload.keyId)
+@@ -334,8 +350,8 @@
+         delete user.isOldToken
+       }
+
+-      // approve login
+-      done(null, user)
++      // The validated origin belongs to this request, not the shared User model.
++      done(null, user, TokenManager.playbackAuthInfo(jwt_payload))
+     }
+   }
+
+@@ -359,9 +375,10 @@
          }
        }
 
@@ -232,7 +359,7 @@
          }
        })
 
-@@ -370,12 +375,19 @@
+@@ -370,12 +387,19 @@
          return {
            error: 'Invalid refresh token'
          }
@@ -253,7 +380,7 @@
            isGracePeriod = true
            Logger.debug(`[TokenManager] Grace period hit for user ${session.userId}`)
          } else {
-@@ -384,16 +396,6 @@
+@@ -384,16 +408,6 @@
              error: 'Invalid refresh token'
            }
          }
@@ -270,10 +397,12 @@
        }
 
        const user = await Database.userModel.getUserById(decoded.userId)
-@@ -408,17 +410,27 @@
+@@ -408,17 +422,27 @@
          // Return the already rotated refresh token store in the database,
          // and generate a new access token without changing the refresh token
          // again
+-        const accessToken = this.generateTempAccessToken(user)
+-        this.setRefreshTokenCookie(req, res, session.refreshToken)
 +        // Recheck the stored session after the asynchronous user lookup.
 +        const activeSession = await Database.sessionModel.findOne({
 +          attributes: ['refreshToken', 'expiresAt', 'lastRefreshToken', 'lastRefreshTokenExpiresAt'],
@@ -281,8 +410,7 @@
 +        })
 +        if (!activeSession) return { error: 'Invalid refresh token' }
 +
-         const accessToken = this.generateTempAccessToken(user)
--        this.setRefreshTokenCookie(req, res, session.refreshToken)
++        const accessToken = this.generateTempAccessToken(user, session.id)
 +        if (!this.shouldKeepBrowserSession(activeSession, refreshToken, req.cookies?.refresh_token)) {
 +          this.setRefreshTokenCookie(req, res, activeSession.refreshToken)
 +        }
@@ -301,12 +429,17 @@
        return {
          accessToken: newTokens.accessToken,
          refreshToken: newTokens.refreshToken,
-@@ -503,23 +515,71 @@
+@@ -503,45 +527,100 @@
      return null
    }
 
 -  /**
 -   * Destroy all JWT sessions for the user that owns this refresh token
+-   *
+-   * @param {string} refreshToken
+-   */
+-  async invalidateAllSessionsForRefreshToken(refreshToken) {
+-    if (!refreshToken) return
 +  shouldKeepBrowserSession(session, refreshToken, browserCookie, now = new Date()) {
 +    if (!browserCookie || browserCookie === refreshToken) return false
 +    if (!session || !(session.expiresAt > now)) return true
@@ -337,12 +470,41 @@
 +      return null
 +    }
 +    if (decoded.type !== 'refresh' || !decoded.userId) return null
-+
-+    const session = await Database.sessionModel.findOne({
+
+     const session = await Database.sessionModel.findOne({
+-      where: {
+-        [Op.or]: [{ refreshToken: refreshToken }, { lastRefreshToken: refreshToken }]
+-      }
 +      attributes: ['id', 'userId', 'refreshToken', 'expiresAt', 'lastRefreshToken', 'lastRefreshTokenExpiresAt'],
 +      where: this.activeRefreshSessionWhere(decoded.userId, refreshToken, now),
 +      transaction
-+    })
+     })
+-    if (!session) return
+-
+-    const numDeleted = await Database.sessionModel.destroy({ where: { userId: session.userId } })
+-    Logger.info(`[TokenManager] Invalidated all JWT sessions for user ${session.userId}, ${numDeleted} deleted`)
+-  }
+-
+-  /**
+-   * Invalidate a refresh token - used for logout
+-   *
+-   * @param {string} refreshToken
+-   * @returns {Promise<boolean>}
+-   */
+-  async invalidateRefreshToken(refreshToken) {
+-    if (!refreshToken) {
+-      Logger.error(`[TokenManager] No refresh token provided to invalidate`)
+-      return false
+-    }
+-
+-    try {
+-      const numDeleted = await Database.sessionModel.destroy({ where: { refreshToken: refreshToken } })
+-      Logger.info(`[TokenManager] Refresh token invalidated, ${numDeleted} sessions deleted`)
+-      return true
+-    } catch (error) {
+-      Logger.error(`[TokenManager] Error invalidating refresh token: ${error.message}`)
+-      return false
+-    }
 +    if (!session) return null
 +    const user = await Database.userModel.findOne({
 +      attributes: ['id'],
@@ -352,67 +514,58 @@
 +    return user ? session : null
 +  }
 +
-+  /**
-+   * Destroy all JWT sessions only when the refresh token still authorizes the user.
-    *
-    * @param {string} refreshToken
-+   * @param {string} [browserCookie]
-+   * @returns {Promise<{ keepBrowserSession: boolean }>}
-    */
--  async invalidateAllSessionsForRefreshToken(refreshToken) {
--    if (!refreshToken) return
--
--    const session = await Database.sessionModel.findOne({
--      where: {
--        [Op.or]: [{ refreshToken: refreshToken }, { lastRefreshToken: refreshToken }]
--      }
-+  async invalidateAllSessionsForRefreshToken(refreshToken, browserCookie) {
-+    if (typeof refreshToken !== 'string' || !refreshToken) {
-+      return { keepBrowserSession: this.shouldKeepBrowserSession(null, refreshToken, browserCookie) }
++  async revokeLogin({ refreshToken, browserCookie, bearer, allDevices }) {
++    const keepBrowserSession = this.shouldKeepBrowserSession(null, refreshToken, browserCookie)
++    const bearerLoginId = bearer?.authInfo.loginSessionId
++    if (!refreshToken && !bearerLoginId) {
++      return {
++        keepBrowserSession,
++        userId: bearer?.userId,
++        legacyAccessId: bearer?.authInfo.legacyAccessId,
++        includeUnbound: Boolean(bearer && allDevices)
++      }
 +    }
 +
 +    return Database.sequelize.transaction({ type: Transaction.TYPES.IMMEDIATE }, async transaction => {
 +      const now = new Date()
-+      const session = await this.findActiveSessionForRefreshToken(refreshToken, transaction, now)
-+      const keepBrowserSession = this.shouldKeepBrowserSession(session, refreshToken, browserCookie, now)
-+      // Stale cookies may clean up only their own unrotated session.
-+      await Database.sessionModel.destroy({ where: session ? { userId: session.userId } : { refreshToken }, transaction })
-+      return { keepBrowserSession }
-     })
--    if (!session) return
--
--    const numDeleted = await Database.sessionModel.destroy({ where: { userId: session.userId } })
--    Logger.info(`[TokenManager] Invalidated all JWT sessions for user ${session.userId}, ${numDeleted} deleted`)
++      let session = refreshToken
++        ? await this.findActiveSessionForRefreshToken(refreshToken, transaction, now)
++        : await TokenManager.findActiveLogin(bearer.userId, bearerLoginId, transaction, now)
++      if (session && !refreshToken) {
++        const user = await Database.userModel.findOne({
++          attributes: ['id'], where: { id: session.userId, isActive: true }, transaction
++        })
++        if (!user) session = null
++      }
++
++      if (!session) {
++        if (typeof refreshToken !== 'string' || !refreshToken) return { keepBrowserSession }
++        // An expired credential can only clear its exact stored current row.
++        const expired = await Database.sessionModel.findOne({
++          attributes: ['id', 'userId'], where: { refreshToken, expiresAt: { [Op.lte]: now } }, transaction
++        })
++        if (!expired) return { keepBrowserSession }
++        const deleted = await Database.sessionModel.destroy({ where: { id: expired.id, userId: expired.userId }, transaction })
++        return { keepBrowserSession, userId: expired.userId, loginSessionIds: deleted ? [expired.id] : [] }
++      }
++
++      const userId = session.userId
++      const rows = allDevices
++        ? await Database.sessionModel.findAll({ attributes: ['id'], where: { userId }, transaction })
++        : [session]
++      const loginSessionIds = rows.map(row => row.id)
++      const deleted = await Database.sessionModel.destroy({ where: { id: { [Op.in]: loginSessionIds }, userId }, transaction })
++      if (deleted !== loginSessionIds.length) throw new Error('Could not complete login revocation')
++      return {
++        keepBrowserSession: this.shouldKeepBrowserSession(session, refreshToken, browserCookie, now),
++        userId,
++        loginSessionIds,
++        includeUnbound: allDevices
++      }
++    })
    }
+ }
 
-   /**
-@@ -529,13 +589,21 @@
-+   * @param {string} [browserCookie]
--   * @returns {Promise<boolean>}
-+   * @returns {Promise<{ keepBrowserSession: boolean } | false>}
-    */
--  async invalidateRefreshToken(refreshToken) {
--    if (!refreshToken) {
-+  async invalidateRefreshToken(refreshToken, browserCookie) {
-+    if (typeof refreshToken !== 'string' || !refreshToken) {
-       Logger.error(`[TokenManager] No refresh token provided to invalidate`)
-       return false
-     }
-
-     try {
--      const numDeleted = await Database.sessionModel.destroy({ where: { refreshToken: refreshToken } })
-+      const { numDeleted, keepBrowserSession } = await Database.sequelize.transaction({ type: Transaction.TYPES.IMMEDIATE }, async transaction => {
-+        const now = new Date()
-+        const session = await this.findActiveSessionForRefreshToken(refreshToken, transaction, now)
-+        const keepBrowserSession = this.shouldKeepBrowserSession(session, refreshToken, browserCookie, now)
-+        // Either valid alias identifies the same row. Outside grace only a matching current cookie may be cleaned up.
-+        const numDeleted = await Database.sessionModel.destroy({ where: session ? { id: session.id } : { refreshToken }, transaction })
-+        return { numDeleted, keepBrowserSession }
-+      })
-       Logger.info(`[TokenManager] Refresh token invalidated, ${numDeleted} sessions deleted`)
--      return true
-+      return { keepBrowserSession }
-     } catch (error) {
 --- a/server/controllers/MeController.js
 +++ b/server/controllers/MeController.js
 @@ -1,3 +1,4 @@
@@ -618,19 +771,20 @@
     */
    async getOpenSession(req, res) {
 -    const libraryItem = await Database.libraryItemModel.getExpandedById(req.playbackSession.libraryItemId)
-+    if (req.user.id !== req.playbackSession.userId) return res.sendStatus(403)
++    if (!this.playbackSessionManager.canControlSession(req.user, req.authInfo, req.playbackSession)) return res.sendStatus(403)
 +    const libraryItem = await this.playbackSessionManager.authorizedLibraryItem(req.playbackSession)
 +    if (!libraryItem || !(await this.playbackSessionManager.isCurrentSession(req.playbackSession))) return res.sendStatus(404)
      const sessionForClient = req.playbackSession.toJSONForClient(libraryItem)
      res.json(sessionForClient)
    }
-@@ -164,8 +166,21 @@
+@@ -164,8 +166,23 @@
     * @param {RequestWithUser} req
     * @param {Response} res
     */
 -  sync(req, res) {
 -    this.playbackSessionManager.syncSessionRequest(req.user, req.playbackSession, req.body, res)
 +  async sync(req, res, next) {
++    if (!this.playbackSessionManager.canControlSession(req.user, req.authInfo, req.playbackSession)) return res.sendStatus(403)
 +    try {
 +      await this.playbackSessionManager.syncSessionRequest(req.user, req.playbackSession, req.body, res)
 +    } catch (error) {
@@ -639,6 +793,7 @@
 +  }
 +
 +  async heartbeat(req, res, next) {
++    if (!this.playbackSessionManager.canControlSession(req.user, req.authInfo, req.playbackSession)) return res.sendStatus(403)
 +    try {
 +      const status = await this.playbackSessionManager.heartbeat(req.user, req.playbackSession, req.body?.epoch)
 +      res.sendStatus(status)
@@ -648,7 +803,7 @@
    }
 
    /**
-@@ -176,10 +191,22 @@
+@@ -176,10 +193,23 @@
     * @param {RequestWithUser} req
     * @param {Response} res
     */
@@ -657,6 +812,7 @@
 -    if (syncData && !Object.keys(syncData).length) syncData = null
 -    this.playbackSessionManager.closeSessionRequest(req.user, req.playbackSession, syncData, res)
 +  async close(req, res, next) {
++    if (!this.playbackSessionManager.canControlSession(req.user, req.authInfo, req.playbackSession)) return res.sendStatus(403)
 +    try {
 +      await this.playbackSessionManager.closeSessionRequest(req.user, req.playbackSession, req.body, res)
 +    } catch (error) {
@@ -675,7 +831,7 @@
    }
 
    /**
-@@ -252,8 +279,12 @@
+@@ -252,8 +282,12 @@
     * @param {RequestWithUser} req
     * @param {Response} res
     */
@@ -690,7 +846,7 @@
    }
 
    /**
-@@ -264,8 +295,12 @@
+@@ -264,8 +298,12 @@
     * @param {RequestWithUser} req
     * @param {Response} res
     */
@@ -705,7 +861,7 @@
    }
 
    /**
-@@ -280,7 +315,7 @@
+@@ -280,7 +318,7 @@
    async getTrack(req, res) {
      const audioTrackIndex = toNumber(req.params.index, null)
      if (audioTrackIndex === null) {
@@ -714,15 +870,14 @@
        return res.sendStatus(400)
      }
 
-@@ -301,19 +336,20 @@
+@@ -301,19 +339,19 @@
        return res.sendStatus(404)
      }
 
 -    const user = await Database.userModel.getUserById(playbackSession.userId)
 -    const item = await Database.libraryItemModel.getExpandedById(playbackSession.libraryItemId)
 -    if (!user?.isActive || !item?.media || !user.checkCanAccessLibraryItem(item)) return res.sendStatus(404)
-+    if (!(await this.playbackSessionManager.authorizedLibraryItem(playbackSession)) ||
-+        !(await this.playbackSessionManager.isCurrentSession(playbackSession))) {
++    if (!(await this.playbackSessionManager.isAuthorizedMediaSession(playbackSession))) {
 +      await this.playbackSessionManager.removeSession(playbackSession.id)
 +      return res.sendStatus(404)
 +    }
@@ -762,7 +917,7 @@
      const userPlaylists = await Database.playlistModel.findAll({
 --- a/server/managers/PlaybackSessionManager.js
 +++ b/server/managers/PlaybackSessionManager.js
-@@ -1,4 +1,6 @@
+@@ -1,10 +1,13 @@
 -const uuidv4 = require('uuid').v4
 +const { validate: isUUID, v5: uuidv5 } = require('uuid')
 +const PlaybackLease = require('../playback-lease.cjs')
@@ -770,7 +925,14 @@
  const Path = require('path')
  const { inspectStoredPath } = require('../utils/dopameLibraryPaths')
  const serverVersion = require('../../package.json').version
-@@ -21,8 +23,6 @@
+ const Logger = require('../Logger')
+ const SocketAuthority = require('../SocketAuthority')
+ const Database = require('../Database')
++const TokenManager = require('../auth/TokenManager')
+
+ const date = require('../libs/dateAndTime')
+ const fs = require('../libs/fsExtra')
+@@ -21,10 +24,44 @@
    constructor() {
      this.StreamsPath = Path.join(global.MetadataPath, 'streams')
 
@@ -778,8 +940,46 @@
 -
      /** @type {PlaybackSession[]} */
      this.sessions = []
++    this.playbackLifecycle = Promise.resolve()
++  }
++
++  withPlaybackLifecycle(operation) {
++    const result = this.playbackLifecycle.then(operation)
++    this.playbackLifecycle = result.catch(() => {})
++    return result
++  }
++
++  async canUseLogin(userId, loginSessionId, transaction) {
++    return !loginSessionId || Boolean(await TokenManager.findActiveLogin(userId, loginSessionId, transaction))
++  }
++
++  samePlaybackOrigin(authInfo, session) {
++    return authInfo.loginSessionId === session.loginSessionId && authInfo.legacyAccessId === session.legacyAccessId
++  }
++
++  canControlSession(user, authInfo, session) {
++    return user.id === session.userId && this.samePlaybackOrigin(authInfo || {}, session)
++  }
++
++  revokePlaybackLogins(revoke) {
++    return this.withPlaybackLifecycle(async () => {
++      const result = await revoke()
++      if (!result.userId) return result
++
++      const loginSessionIds = new Set(result.loginSessionIds)
++      for (const session of this.sessions) {
++        if (session.userId !== result.userId) continue
++        const selected = session.loginSessionId
++          ? loginSessionIds.has(session.loginSessionId)
++          : result.includeUnbound || (result.legacyAccessId && session.legacyAccessId === result.legacyAccessId)
++        if (selected) this.removeSession(session.id)
++      }
++      return result
++    })
    }
-@@ -34,10 +34,10 @@
+
+   /**
+@@ -34,10 +71,10 @@
     * @returns {PlaybackSession}
     */
    getSession(sessionId) {
@@ -792,16 +992,28 @@
    }
    getStream(sessionId) {
      const session = this.getSession(sessionId)
-@@ -80,7 +80,7 @@
+@@ -79,12 +116,15 @@
+    * @param {string} [episodeId]
     */
    async startSessionRequest(req, res, episodeId) {
-     const deviceInfo = await this.getDeviceInfo(req, req.body?.deviceInfo)
+-    const deviceInfo = await this.getDeviceInfo(req, req.body?.deviceInfo)
 -    Logger.debug(`[PlaybackSessionManager] startSessionRequest for device ${deviceInfo.deviceDescription}`)
-+    Logger.debug('[PlaybackSessionManager] Opening playback session')
      const { libraryItem, body: options } = req
-     const session = await this.startSession(req.user, deviceInfo, libraryItem, episodeId, options)
-     if (!session) return res.sendStatus(404)
-@@ -94,22 +94,67 @@
+-    const session = await this.startSession(req.user, deviceInfo, libraryItem, episodeId, options)
+-    if (!session) return res.sendStatus(404)
+-    res.json(session.toJSONForClient(libraryItem))
++    try {
++      const { session, status } = await this.startSession(req, libraryItem, episodeId, options || {})
++      if (!session) return res.sendStatus(status)
++      res.json(session.toJSONForClient(libraryItem))
++    } catch {
++      Logger.error('[PlaybackSessionManager] Could not open playback')
++      if (!res.headersSent) res.sendStatus(500)
++    }
+   }
+
+   /**
+@@ -94,22 +134,71 @@
     * @param {*} payload
     * @param {import('express').Response} res
     */
@@ -823,7 +1035,7 @@
 +  }
 +
 +  async authorizedLibraryItem(session) {
-+    if (!session.lease.active) return null
++    if (!session.lease.active || !(await this.canUseLogin(session.userId, session.loginSessionId))) return null
 +    const user = await Database.userModel.findByPk(session.userId)
 +    const item = await Database.libraryItemModel.getExpandedById(session.libraryItemId)
 +    if (!user?.isActive || !item?.media || !user.checkCanAccessLibraryItem(item)) return null
@@ -837,10 +1049,14 @@
 +    return session.lease.active && order.sessionId === session.id && order.epoch === session.progressEpoch
 +  }
 +
++  async isAuthorizedMediaSession(session) {
++    return Boolean(await this.authorizedLibraryItem(session)) && await this.isCurrentSession(session)
++  }
++
 +  async heartbeat(user, session, epoch) {
 +    if (session.userId !== user.id) return 403
 +    if (epoch !== session.progressEpoch) return 409
-+    if (!(await this.authorizedLibraryItem(session)) || !(await this.isCurrentSession(session))) {
++    if (!(await this.isAuthorizedMediaSession(session)) || !session.lease.active) {
 +      await this.removeSession(session.id)
 +      return 404
 +    }
@@ -877,7 +1093,7 @@
        const result = await this.syncLocalSession(user, sessionJson, deviceInfo)
        syncResults.push(result)
      }
-@@ -126,153 +171,86 @@
+@@ -126,153 +215,86 @@
     * @param {*} deviceInfo
     * @returns
     */
@@ -1109,7 +1325,7 @@
    }
 
    /**
-@@ -284,11 +262,7 @@
+@@ -284,11 +306,7 @@
      const deviceInfo = await this.getDeviceInfo(req, req.body?.deviceInfo)
      const sessionJson = req.body
      const result = await this.syncLocalSession(req.user, sessionJson, deviceInfo)
@@ -1122,30 +1338,50 @@
    }
 
    /**
-@@ -299,8 +273,7 @@
+@@ -299,74 +317,90 @@
     * @param {import('express').Response} res
     */
    async closeSessionRequest(user, session, syncData, res) {
 -    await this.closeSession(user, session, syncData)
 -    res.sendStatus(200)
-+    await this.syncSessionRequest(user, session, syncData, res, 'close')
-   }
-
-   /**
-@@ -316,8 +289,8 @@
-     // Close any sessions already open for user and device
-     const userSessions = this.sessions.filter((playbackSession) => playbackSession.userId === user.id && playbackSession.deviceId === deviceInfo.id)
-     for (const session of userSessions) {
+-  }
+-
+-  /**
+-   *
+-   * @param {import('../models/User')} user
+-   * @param {DeviceInfo} deviceInfo
+-   * @param {import('../models/LibraryItem')} libraryItem
+-   * @param {string|null} episodeId
+-   * @param {{forceDirectPlay?:boolean, forceTranscode?:boolean, mediaPlayer:string, supportedMimeTypes?:string[]}} options
+-   * @returns {Promise<PlaybackSession>}
+-   */
+-  async startSession(user, deviceInfo, libraryItem, episodeId, options) {
+-    // Close any sessions already open for user and device
+-    const userSessions = this.sessions.filter((playbackSession) => playbackSession.userId === user.id && playbackSession.deviceId === deviceInfo.id)
+-    for (const session of userSessions) {
 -      Logger.info(`[PlaybackSessionManager] startSession: Closing open session "${session.displayTitle}" for user "${user.username}" (Device: ${session.deviceDescription})`)
 -      await this.closeSession(user, session, null)
-+      Logger.debug('[PlaybackSessionManager] Replacing previous playback session')
-+      await this.closeSession(user, session)
-     }
+-    }
++    await this.syncSessionRequest(user, session, syncData, res, 'close')
++  }
++
++  async startSession(req, libraryItem, episodeId, options) {
++    const { user } = req
++    const authInfo = req.authInfo || {}
++    const { loginSessionId, legacyAccessId } = authInfo
++    if (!(await this.canUseLogin(user.id, loginSessionId))) return { status: 401 }
 
      const trackList = libraryItem.getTrackList(episodeId)
-@@ -328,26 +301,27 @@
+     const allowedTracks = await Promise.all(trackList.map((track) => inspectStoredPath(track.metadata?.path, 'file')))
+-    if (!allowedTracks.length || allowedTracks.some((path) => !path)) return null
+-
+-    const shouldDirectPlay = options.forceDirectPlay || (!options.forceTranscode && libraryItem.media.checkCanDirectPlay(options.supportedMimeTypes, episodeId))
++    if (!allowedTracks.length || allowedTracks.some((path) => !path)) return { status: 404 }
++
++    const shouldDirectPlay = options.forceDirectPlay ||
++      (!options.forceTranscode && libraryItem.media.checkCanDirectPlay(options.supportedMimeTypes, episodeId))
      const mediaPlayer = options.mediaPlayer || 'unknown'
-
+-
      const mediaItemId = episodeId || libraryItem.media.id
 -    const userProgress = user.getMediaProgress(mediaItemId)
 -    let userStartTime = 0
@@ -1157,56 +1393,106 @@
 -        userStartTime = Number.parseFloat(userProgress.currentTime) || 0
 -      }
 -    }
-     const newPlaybackSession = new PlaybackSession()
+-    const newPlaybackSession = new PlaybackSession()
 -    newPlaybackSession.setData(libraryItem, user.id, mediaPlayer, deviceInfo, userStartTime, episodeId)
-+    newPlaybackSession.setData(libraryItem, user.id, mediaPlayer, deviceInfo, 0, episodeId)
-+    const order = await withProgressOrder(Database.sequelize, this.progressKey(newPlaybackSession),
-+      { kind: 'open', sessionId: newPlaybackSession.id }, async (transaction) => {
-+        const saved = await Database.mediaProgressModel.findOne({ where: { userId: user.id, mediaItemId }, transaction })
-+        return saved && !saved.isFinished ? Number.parseFloat(saved.currentTime) || 0 : 0
-+      })
-+    const userStartTime = order.value
-+    newPlaybackSession.startTime = userStartTime
-+    newPlaybackSession.currentTime = userStartTime
-+    newPlaybackSession.progressEpoch = order.epoch
-+    newPlaybackSession.progressRevision = order.revision
-+    await this.revokeProgressSessions(user.id, mediaItemId, order.epoch)
-
-     let audioTracks = []
-     if (shouldDirectPlay) {
+-
+-    let audioTracks = []
+-    if (shouldDirectPlay) {
 -      Logger.debug(`[PlaybackSessionManager] "${user.username}" starting direct play session for item "${libraryItem.id}" (session started) (Device: ${newPlaybackSession.deviceDescription})`)
-+      Logger.debug('[PlaybackSessionManager] Direct playback started')
-       audioTracks = trackList
-       newPlaybackSession.playMethod = PlayMethod.DIRECTPLAY
-     } else {
+-      audioTracks = trackList
+-      newPlaybackSession.playMethod = PlayMethod.DIRECTPLAY
+-    } else {
 -      Logger.debug(`[PlaybackSessionManager] "${user.username}" starting stream session for item "${libraryItem.id}" (Device: ${newPlaybackSession.deviceDescription})`)
-+      Logger.debug('[PlaybackSessionManager] Transcoded playback started')
-       const stream = new Stream(newPlaybackSession.id, this.StreamsPath, user, libraryItem, episodeId, userStartTime)
-       await stream.generatePlaylist()
-       stream.start() // Start transcode
-@@ -357,12 +331,20 @@
-       newPlaybackSession.playMethod = PlayMethod.TRANSCODE
-
-       stream.on('closed', () => {
+-      const stream = new Stream(newPlaybackSession.id, this.StreamsPath, user, libraryItem, episodeId, userStartTime)
+-      await stream.generatePlaylist()
+-      stream.start() // Start transcode
+-
+-      audioTracks = [stream.getAudioTrack()]
+-      newPlaybackSession.stream = stream
+-      newPlaybackSession.playMethod = PlayMethod.TRANSCODE
+-
+-      stream.on('closed', () => {
 -        Logger.debug(`[PlaybackSessionManager] Stream closed for session "${newPlaybackSession.id}" (Device: ${newPlaybackSession.deviceDescription})`)
-+        Logger.debug('[PlaybackSessionManager] Stream closed')
-         newPlaybackSession.stream = null
-       })
-     }
-     newPlaybackSession.audioTracks = audioTracks
-
-+    newPlaybackSession.lease = new PlaybackLease(() => {
-+      this.removeSession(newPlaybackSession.id).catch(() => Logger.error('[PlaybackSessionManager] Could not expire playback session'))
+-        newPlaybackSession.stream = null
+-      })
+-    }
+-    newPlaybackSession.audioTracks = audioTracks
+-
+-    this.sessions.push(newPlaybackSession)
+-    SocketAuthority.adminEmitter('user_stream_update', user.toJSONForPublic(this.sessions))
+-
+-    return newPlaybackSession
++
++    return this.withPlaybackLifecycle(async () => {
++      if (!(await this.canUseLogin(user.id, loginSessionId))) return { status: 401 }
++
++      const deviceInfo = await this.getDeviceInfo(req, options.deviceInfo)
++      const session = new PlaybackSession()
++      session.setData(libraryItem, user.id, mediaPlayer, deviceInfo, 0, episodeId)
++      session.loginSessionId = loginSessionId
++      session.legacyAccessId = legacyAccessId
++
++      const order = await withProgressOrder(Database.sequelize, this.progressKey(session),
++        { kind: 'open', sessionId: session.id }, async (transaction) => {
++          const saved = await Database.mediaProgressModel.findOne({ where: { userId: user.id, mediaItemId }, transaction })
++          return saved && !saved.isFinished ? Number.parseFloat(saved.currentTime) || 0 : 0
++        }, undefined, async transaction => await this.canUseLogin(user.id, loginSessionId, transaction) ? null : 'expired')
++      if (!order.applied) return { status: order.reason === 'expired' ? 401 : 404 }
++
++      session.startTime = order.value
++      session.currentTime = order.value
++      session.progressEpoch = order.epoch
++      session.progressRevision = order.revision
++
++      try {
++        if (shouldDirectPlay) {
++          session.audioTracks = trackList
++          session.playMethod = PlayMethod.DIRECTPLAY
++        } else {
++          const stream = new Stream(session.id, this.StreamsPath, user, libraryItem, episodeId, order.value)
++          session.stream = stream
++          await stream.generatePlaylist()
++          session.audioTracks = [stream.getAudioTrack()]
++          session.playMethod = PlayMethod.TRANSCODE
++          stream.once('closed', () => {
++            this.removeSession(session.id)
++          })
++        }
++
++        session.lease = new PlaybackLease(() => this.removeSession(session.id))
++        const activeLogin = await this.canUseLogin(user.id, loginSessionId)
++        if (!activeLogin || !(await this.isCurrentSession(session))) {
++          await this.finishSession(session)
++          return { status: activeLogin ? 404 : 401 }
++        }
++      } catch (error) {
++        await this.finishSession(session)
++        throw error
++      }
++
++      const previous = this.sessions.filter(existing => existing.userId === user.id &&
++        ((existing.deviceId === deviceInfo.id && this.samePlaybackOrigin(authInfo, existing)) ||
++          ((existing.episodeId || existing.bookId) === mediaItemId && existing.progressEpoch < order.epoch)))
++      for (const existing of previous) this.removeSession(existing.id)
++
++      this.sessions.push(session)
++      if (session.stream) {
++        session.stream.start().catch(() => {
++          Logger.error('[PlaybackSessionManager] Could not start playback stream')
++          this.removeSession(session.id)
++        })
++      }
++      try {
++        SocketAuthority.adminEmitter('user_stream_update', user.toJSONForPublic(this.sessions))
++      } catch {
++        Logger.error('[PlaybackSessionManager] Could not announce open playback')
++      }
++      return { session, status: 200 }
 +    })
-+    if (!(await this.isCurrentSession(newPlaybackSession))) {
-+      newPlaybackSession.lease.revoke()
-+      if (newPlaybackSession.stream) await newPlaybackSession.stream.close()
-+      return null
-+    }
-     this.sessions.push(newPlaybackSession)
-     SocketAuthority.adminEmitter('user_stream_update', user.toJSONForPublic(this.sessions))
+   }
 
-@@ -376,89 +358,79 @@
+   /**
+@@ -376,89 +410,112 @@
     * @param {*} syncData
     * @returns {Promise<boolean>}
     */
@@ -1261,7 +1547,10 @@
 +        markAsFinishedTimeRemaining: library.librarySettings.markAsFinishedTimeRemaining,
 +        markAsFinishedPercentComplete: library.librarySettings.markAsFinishedPercentComplete
 +      }, { kind, sessionId: session.id, epoch: syncData.epoch, seq: syncData.seq },
-+      () => session.lease.active ? null : 'expired')
++      async transaction => {
++        const loginActive = session.lease.active && await this.canUseLogin(session.userId, session.loginSessionId, transaction)
++        return loginActive && session.lease.active ? null : 'expired'
++      })
 +      if (!result.applied) return {
 +        status: result.reason === 'duplicate' ? 200 : (result.statusCode || (result.reason === 'expired' ? 404 : 409)),
 +        duplicate: result.reason === 'duplicate',
@@ -1286,7 +1575,57 @@
 -        sessionId: session.id,
 -        deviceDescription: session.deviceDescription,
 -        data: updateResponse.mediaProgress.getOldMediaProgress()
--      })
++    session.pendingWrite = pendingWrite
++    return pendingWrite
++  }
++
++  async closeSession(user, session) {
++    await this.removeSession(session.id)
++    SocketAuthority.adminEmitter('user_stream_update', user.toJSONForPublic(this.sessions))
++  }
++
++  async saveSession(session) {
++    if (!session.timeListening) return
++    // The upsert also handles a concurrent explicit close or lease expiry.
++    await Database.createPlaybackSession(session)
++  }
++
++  /**
++   *
++   * @param {string} sessionId
++   */
++  removeSession(sessionId) {
++    const session = this.sessions.find((candidate) => candidate.id === sessionId)
++    if (!session) return Promise.resolve()
++    this.sessions = this.sessions.filter((candidate) => candidate.id !== sessionId)
++    const cleanup = this.finishSession(session)
++    try {
++      SocketAuthority.clientEmitter(session.userId, 'user_session_closed', session.id)
++    } catch {
++      Logger.error('[PlaybackSessionManager] Could not announce closed playback')
++    }
++    return cleanup
++  }
++
++  async finishSession(session) {
++    try {
++      session.lease?.revoke()
++    } catch {
++      Logger.error('[PlaybackSessionManager] Could not close tracked playback response')
++    }
++    // Calling close sets the stream's closed flag and cancels its process before it awaits file cleanup.
++    const closeStream = async () => {
++      try {
++        await session.stream?.close()
++      } catch {
++        Logger.error('[PlaybackSessionManager] Could not close playback stream')
++      }
++    }
++    const streamCleanup = closeStream()
++    try {
++      await withProgressOrder(Database.sequelize, this.progressKey(session), {
++        kind: 'revoke', sessionId: session.id, epoch: session.progressEpoch
+       })
 -    }
 -    this.saveSession(session)
 -
@@ -1304,34 +1643,15 @@
 -    if (syncData) {
 -      await this.syncSession(user, session, syncData)
 -    } else {
--      await this.saveSession(session)
++    } catch {
++      Logger.error('[PlaybackSessionManager] Could not retire playback progress order')
++    }
++    try {
+       await this.saveSession(session)
 -    }
 -    Logger.debug(`[PlaybackSessionManager] closeSession`)
-+    session.pendingWrite = pendingWrite
-+    return pendingWrite
-+  }
-+
-+  async closeSession(user, session) {
-+    await this.removeSession(session.id)
-     SocketAuthority.adminEmitter('user_stream_update', user.toJSONForPublic(this.sessions))
-+  }
-+
-+  async saveSession(session) {
-+    if (!session.timeListening) return
-+    // The upsert also handles a concurrent explicit close or lease expiry.
-+    await Database.createPlaybackSession(session)
-+  }
-+
-+  /**
-+   *
-+   * @param {string} sessionId
-+   */
-+  async removeSession(sessionId) {
-+    const session = this.sessions.find((candidate) => candidate.id === sessionId)
-+    if (!session) return
-+    this.sessions = this.sessions.filter((candidate) => candidate.id !== sessionId)
-+    session.lease.revoke()
-     SocketAuthority.clientEmitter(session.userId, 'user_session_closed', session.id)
+-    SocketAuthority.adminEmitter('user_stream_update', user.toJSONForPublic(this.sessions))
+-    SocketAuthority.clientEmitter(session.userId, 'user_session_closed', session.id)
 -    return this.removeSession(session.id)
 -  }
 -
@@ -1358,11 +1678,10 @@
 -    }
 -    this.sessions = this.sessions.filter((s) => s.id !== sessionId)
 -    Logger.debug(`[PlaybackSessionManager] Removed session`)
-+    await withProgressOrder(Database.sequelize, this.progressKey(session), {
-+      kind: 'revoke', sessionId: session.id, epoch: session.progressEpoch
-+    })
-+    if (session.stream) await session.stream.close()
-+    await this.saveSession(session)
++    } catch {
++      Logger.error('[PlaybackSessionManager] Could not save retired playback history')
++    }
++    await streamCleanup
    }
 
    /**
@@ -1434,6 +1753,19 @@
 +      silent: true,
 +      transaction
      })
+   }
+
+--- a/server/models/Session.js
++++ b/server/models/Session.js
+@@ -29,8 +29,8 @@
+     this.user
+   }
+
+-  static async createSession(userId, ipAddress, userAgent, refreshToken, expiresAt) {
+-    const session = await Session.create({ userId, ipAddress, userAgent, refreshToken, expiresAt })
++  static async createSession(userId, ipAddress, userAgent, refreshToken, expiresAt, transaction) {
++    const session = await Session.create({ userId, ipAddress, userAgent, refreshToken, expiresAt }, { transaction })
+     return session
    }
 
 --- a/server/models/User.js
@@ -1576,6 +1908,158 @@
        audioTracks: this.audioTracks.map((at) => at.toJSON?.() || { ...at }),
        libraryItem: libraryItem?.toOldJSONExpanded() || null,
        coverAspectRatio: this.coverAspectRatio !== null ? this.coverAspectRatio : undefined // Used for share sessions
+--- a/server/objects/Stream.js
++++ b/server/objects/Stream.js
+@@ -32,6 +32,7 @@
+     this.finalPlaylistPath = Path.join(this.streamPath, 'final-output.m3u8')
+     this.startTime = startTime
+
++    this.closed = false
+     this.ffmpeg = null
+     this.loop = null
+     this.isResetting = false
+@@ -123,6 +124,7 @@
+   }
+
+   async checkSegmentNumberRequest(segNum) {
++    if (this.closed) return false
+     const segStartTime = segNum * this.segmentLength
+     if (this.segmentStartNumber > segNum) {
+       Logger.warn(`[STREAM] Segment #${segNum} Request is before starting segment number #${this.segmentStartNumber} - Reset Transcode`)
+@@ -153,6 +155,7 @@
+   async checkFiles() {
+     try {
+       var files = await fs.readdir(this.streamPath)
++      if (this.closed) return
+       files.forEach((file) => {
+         var extname = Path.extname(file)
+         if (extname === '.ts') {
+@@ -232,18 +235,25 @@
+   }
+
+   async start() {
++    if (this.closed) return
+     Logger.info(`[STREAM] START STREAM - Num Segments: ${this.numSegments}`)
+
+     /** @type {import('../libs/fluentFfmpeg/index').FfmpegCommand} */
+-    this.ffmpeg = Ffmpeg()
++    const ffmpeg = Ffmpeg()
++    this.ffmpeg = ffmpeg
+     this.furthestSegmentCreated = 0
+
+     const adjustedStartTime = Math.max(this.startTime - this.maxSeekBackTime, 0)
+     const trackStartTime = await writeConcatFile(this.tracks, this.concatFilesPath, adjustedStartTime)
++    if (this.closed) {
++      await fs.remove(this.streamPath)
++      return
++    }
++    if (this.ffmpeg !== ffmpeg) return
+     if (trackStartTime == null) {
+       // Close stream show error
+       this.ffmpeg = null
+-      this.close('Failed to write stream concat file')
++      await this.close('Failed to write stream concat file')
+       return
+     }
+
+@@ -296,12 +306,17 @@
+     this.ffmpeg.output(this.finalPlaylistPath)
+
+     this.ffmpeg.on('start', (command) => {
++      if (this.closed || this.ffmpeg !== ffmpeg) {
++        ffmpeg.kill('SIGKILL')
++        return
++      }
+       Logger.info('[INFO] FFMPEG transcoding started with command: ' + command)
+       Logger.info('')
+       if (this.isResetting) {
+         // AAC encode is much slower
+         const clearIsResettingTime = this.transcodeForceAAC ? 3000 : 500
+         setTimeout(() => {
++          if (this.closed || this.ffmpeg !== ffmpeg) return
+           Logger.info('[STREAM] Clearing isResetting')
+           this.isResetting = false
+           this.startLoop()
+@@ -312,10 +327,11 @@
+     })
+
+     this.ffmpeg.on('stderr', (stdErrline) => {
+-      Logger.info(stdErrline)
++      if (!this.closed && this.ffmpeg === ffmpeg) Logger.info(stdErrline)
+     })
+
+     this.ffmpeg.on('error', (err, stdout, stderr) => {
++      if (this.closed || this.ffmpeg !== ffmpeg) return
+       if (err.message && err.message.includes('SIGKILL')) {
+         // This is an intentional SIGKILL
+         Logger.info('[FFMPEG] Transcode Killed')
+@@ -330,7 +346,7 @@
+         if (audioCodec === 'copy' && this.isAACEncodable && errorMessageSuggestsReEncode) {
+           Logger.info(`[Stream] Re-attempting stream with AAC encode`)
+           this.transcodeOptions.forceAAC = true
+-          this.reset(this.startTime)
++          this.reset(this.startTime).catch(() => this.close('Failed to restart playback stream'))
+         } else {
+           // Close stream show error
+           this.close(err.message)
+@@ -339,6 +355,7 @@
+     })
+
+     this.ffmpeg.on('end', (stdout, stderr) => {
++      if (this.closed || this.ffmpeg !== ffmpeg) return
+       Logger.info('[FFMPEG] Transcoding ended')
+       // For very small fast load
+       if (!this.isClientInitialized) {
+@@ -352,10 +369,12 @@
+       clearInterval(this.loop)
+     })
+
+-    this.ffmpeg.run()
++    if (!this.closed && this.ffmpeg === ffmpeg) this.ffmpeg.run()
+   }
+
+   async close(errorMessage = null) {
++    if (this.closed) return
++    this.closed = true
+     clearInterval(this.loop)
+
+     Logger.info('Closing Stream', this.id)
+@@ -387,6 +406,7 @@
+
+   async waitCancelTranscode() {
+     for (let i = 0; i < 20; i++) {
++      if (this.closed) return false
+       if (!this.ffmpeg) return true
+       await new Promise((resolve) => setTimeout(resolve, 500))
+     }
+@@ -395,6 +415,7 @@
+   }
+
+   async reset(time) {
++    if (this.closed) return
+     if (this.isResetting) {
+       return Logger.info(`[STREAM] Stream ${this.id} already resetting`)
+     }
+@@ -403,14 +424,17 @@
+
+     if (this.ffmpeg) {
+       this.cancelTranscode()
+-      await this.waitCancelTranscode()
++      if (!(await this.waitCancelTranscode()) || this.closed) {
++        this.isResetting = false
++        return
++      }
+     }
+
+     this.isTranscodeComplete = false
+     this.startTime = time
+     // this.clientCurrentTime = this.startTime
+     Logger.info(`Stream Reset New Start Time ${secondsToTimestamp(this.startTime)}`)
+-    this.start()
++    await this.start()
+   }
+
+   clientEmit(evtName, data) {
 --- a/server/routers/ApiRouter.js
 +++ b/server/routers/ApiRouter.js
 @@ -179,6 +179,8 @@
@@ -1597,3 +2081,61 @@
      this.router.post('/session/:id/close', SessionController.openSessionMiddleware.bind(this), SessionController.close.bind(this))
 
      //
+--- a/server/routers/HlsRouter.js
++++ b/server/routers/HlsRouter.js
+@@ -18,7 +18,7 @@
+   }
+
+   init() {
+-    this.router.get('/:stream/:file', this.streamFileRequest.bind(this))
++    this.router.get('/:stream/:file', (req, res, next) => this.streamFileRequest(req, res).catch(next))
+   }
+
+   parseSegmentFilename(filename) {
+@@ -51,11 +51,14 @@
+   async streamFileRequest(req, res) {
+     const streamId = req.params.stream
+     // Ensure stream is open
+-    const stream = this.playbackSessionManager.getStream(streamId)
+-    if (!stream) {
+-      Logger.error(`[HlsRouter] Stream "${streamId}" does not exist`)
++    const session = this.playbackSessionManager.getSession(streamId)
++    const stream = session?.stream
++    if (!stream || stream.closed) return res.sendStatus(404)
++    if (!(await this.playbackSessionManager.isAuthorizedMediaSession(session))) {
++      await this.playbackSessionManager.removeSession(session.id)
+       return res.sendStatus(404)
+     }
++    if (!session.lease.active || stream.closed) return res.sendStatus(404)
+
+     // Ensure stream filepath is valid
+     const streamDir = Path.join(this.playbackSessionManager.StreamsPath, streamId)
+@@ -71,7 +74,9 @@
+       return res.sendStatus(400)
+     }
+
+-    if (!(await fs.pathExists(fullFilePath))) {
++    const fileExists = await fs.pathExists(fullFilePath)
++    if (!session.lease.active || stream.closed) return res.sendStatus(404)
++    if (!fileExists) {
+       Logger.warn('File path does not exist', fullFilePath)
+
+       if (fileExt === '.ts') {
+@@ -81,7 +86,7 @@
+           Logger.info(`[HlsRouter] Stream ${streamId} is currently resetting`)
+         } else {
+           const startTimeForReset = await stream.checkSegmentNumberRequest(segNum)
+-          if (startTimeForReset) {
++          if (startTimeForReset && session.lease.active && !stream.closed) {
+             // HLS.js will restart the stream at the new time
+             Logger.info(`[HlsRouter] Resetting Stream - notify client @${startTimeForReset}s`)
+             SocketAuthority.emitter('stream_reset', {
+@@ -94,6 +99,8 @@
+       return res.sendStatus(404)
+     }
+
++    if (!session.lease.track(res)) return res.sendStatus(404)
++    res.set('Cache-Control', 'no-store')
+     res.sendFile(fullFilePath)
+   }
+ }

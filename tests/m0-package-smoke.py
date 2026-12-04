@@ -761,6 +761,55 @@ def verify_logout_ends_read(client, item, account, sample, credentials):
                    headers=request_headers, authenticated=False)
 
 
+def verify_device_playback_isolation(client, first_item, second_library, account, credentials, data):
+    entries = client.json('List the second library', 'GET', f'/api/libraries/{second_library}/items').get('results', [])
+    check(len(entries) == 1, 'Expected one title in the second test library')
+    second_item = identifier(entries[0].get('id'))
+
+    def sign_in_and_play(item):
+        player = Client(client.path)
+        login(player, account)
+        credentials.append(player.token)
+        playback = start_playback(player, item)
+        session_id = identifier(playback['id'])
+        credentials.append(session_id)
+        return player, f"/public/session/{session_id}/track/{playback['audioTracks'][0]['index']}"
+
+    def read(player, route, expected=206):
+        player.request('Read the current player track', 'GET', route, expected=expected,
+                       headers={'Range': 'bytes=0-63'}, authenticated=False)
+
+    first, first_track = sign_in_and_play(first_item)
+    second, second_track = sign_in_and_play(second_item)
+    read(first, first_track)
+    read(second, second_track)
+    with contextlib.closing(sqlite3.connect(data / 'config' / 'absdatabase.sqlite', timeout=10)) as connection:
+        with connection:
+            connection.execute("""
+                CREATE TRIGGER smoke_playback_logout_failure BEFORE DELETE ON sessions
+                BEGIN SELECT RAISE(ABORT, 'synthetic session cleanup failure'); END
+            """)
+        try:
+            first.request('Sign-out storage failure', 'POST', '/logout', expected=500)
+            read(first, first_track)
+            read(second, second_track)
+        finally:
+            with connection:
+                connection.execute('DROP TRIGGER smoke_playback_logout_failure')
+
+    first.request('Sign out the first device', 'POST', '/logout')
+    read(first, first_track, expected=404)
+    read(second, second_track)
+
+    replacement, replacement_track = sign_in_and_play(first_item)
+    read(replacement, replacement_track)
+    read(second, second_track)
+    replacement.request('Sign out all devices', 'POST', '/logout?allDevices=1')
+    read(replacement, replacement_track, expected=404)
+    read(second, second_track, expected=404)
+    print('PASS: a failed sign-out preserves both players; single-device sign-out closes only its player; all-device sign-out closes both.')
+
+
 def verify_library_access_revocation(admin, library, replacement_library, item, account, credentials):
     login(admin, account)
     credentials.append(admin.token)
@@ -967,6 +1016,10 @@ def smoke(source, bun, sample, timeout, scratch_root, book_writes=False, verify_
                     if verify_expiry:
                         verify_media_lease(client, playback_item, credentials)
                     verify_logout_ends_read(client, playback_item, account, sample, credentials)
+                    if other_library:
+                        login(client, account)
+                        credentials.append(client.token)
+                        verify_device_playback_isolation(client, playback_item, other_library, account, credentials, scratch / 'data')
                     verify_library_access_revocation(client, ids[0], other_library, playback_item, account, credentials)
 
         verify_logs(scratch / 'data', credentials)
