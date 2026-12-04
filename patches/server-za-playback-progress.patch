@@ -12,7 +12,7 @@
        userDefaultLibraryId: user.getDefaultLibraryId(libraryIds),
        serverSettings: Database.serverSettings.toJSONForBrowser(),
        ereaderDevices: Database.emailSettings.getEReaderDevices(user),
-@@ -484,43 +484,53 @@
+@@ -484,43 +484,50 @@
       * Use ?allDevices=1 to destroy every session for this user instead of just the current one
       */
      router.post('/logout', async (req, res) => {
@@ -36,12 +36,6 @@
 -      req.logout((err) => {
 -        if (err) {
 -          res.sendStatus(500)
--        } else {
--          const authMethod = req.cookies.auth_method
--
--          res.clearCookie('auth_method')
--
--          let logoutUrl = null
 +      try {
 +        // The refresh token may alternatively be sent in a header.
 +        const refreshToken = req.cookies.refresh_token || req.headers['x-refresh-token']
@@ -58,39 +52,44 @@
 +          }
 +        }
 +        if (userId) await this.onLogout?.(userId)
-
--          if (authMethod === 'openid' || authMethod === 'openid-mobile') {
--            logoutUrl = this.oidcAuthStrategy.getEndSessionUrl(req, req.cookies.openid_id_token, authMethod)
--            res.clearCookie('openid_id_token')
-+        res.clearCookie('refresh_token', { path: '/' })
 +
 +        if (allDevices) {
 +          await this.tokenManager.invalidateAllSessionsForRefreshToken(refreshToken)
 +        } else if (refreshToken) {
 +          if (!(await this.tokenManager.invalidateRefreshToken(refreshToken))) {
 +            return res.sendStatus(500)
-           }
-+        } else {
-+          Logger.info('[Auth] logout: No refresh token on request')
-+        }
-
++          }
+         } else {
+-          const authMethod = req.cookies.auth_method
+-
+-          res.clearCookie('auth_method')
+-
+-          let logoutUrl = null
+-
+-          if (authMethod === 'openid' || authMethod === 'openid-mobile') {
+-            logoutUrl = this.oidcAuthStrategy.getEndSessionUrl(req, req.cookies.openid_id_token, authMethod)
+-            res.clearCookie('openid_id_token')
+-          }
+-
 -          // Tell the user agent (browser) to redirect to the authentification provider's logout URL
 -          // (or redirect_url: null if we don't have one)
 -          res.send({ redirect_url: logoutUrl })
++          Logger.info('[Auth] logout: No refresh token on request')
+         }
+-      })
++
 +        await new Promise((resolve, reject) => {
 +          req.logout(error => error ? reject(error) : resolve())
 +        })
 +
 +        const authMethod = req.cookies.auth_method
++        const openidLogout = authMethod === 'openid' || authMethod === 'openid-mobile'
++        const logoutUrl = openidLogout ? this.oidcAuthStrategy.getEndSessionUrl(req, req.cookies.openid_id_token, authMethod) : null
++
++        // Keep the caller's refresh credential available if revocation fails.
++        res.clearCookie('refresh_token', { path: '/' })
 +        res.clearCookie('auth_method')
-+
-+        let logoutUrl = null
-+        if (authMethod === 'openid' || authMethod === 'openid-mobile') {
-+          logoutUrl = this.oidcAuthStrategy.getEndSessionUrl(req, req.cookies.openid_id_token, authMethod)
-+          res.clearCookie('openid_id_token')
-         }
--      })
-+
++        if (openidLogout) res.clearCookie('openid_id_token')
 +        res.send({ redirect_url: logoutUrl })
 +      } catch {
 +        Logger.error('[Auth] Logout could not complete')
@@ -132,22 +131,76 @@
      Logger.info('[Server] Closing HTTP Server')
 --- a/server/auth/TokenManager.js
 +++ b/server/auth/TokenManager.js
-@@ -503,6 +503,15 @@
+@@ -1,4 +1,4 @@
+-const { Op } = require('sequelize')
++const { Op, Transaction } = require('sequelize')
+ const uuid = require('uuid')
+
+ const Database = require('../Database')
+@@ -503,23 +503,51 @@
      return null
    }
 
-+  async getSessionUserIdForRefreshToken(refreshToken) {
+-  /**
+-   * Destroy all JWT sessions for the user that owns this refresh token
++  async getSessionUserIdForRefreshToken(refreshToken, transaction) {
 +    if (typeof refreshToken !== 'string' || !refreshToken) return null
++    let decoded
++    try {
++      decoded = jwt.verify(refreshToken, TokenManager.TokenSecret)
++    } catch {
++      return null
++    }
++    if (decoded.type !== 'refresh' || !decoded.userId) return null
++
++    const now = new Date()
 +    const session = await Database.sessionModel.findOne({
 +      attributes: ['userId'],
-+      where: { [Op.or]: [{ refreshToken }, { lastRefreshToken: refreshToken }] }
++      where: {
++        userId: decoded.userId,
++        expiresAt: { [Op.gt]: now },
++        [Op.or]: [
++          { refreshToken },
++          { lastRefreshToken: refreshToken, lastRefreshTokenExpiresAt: { [Op.gt]: now } }
++        ]
++      },
++      transaction
 +    })
-+    return session?.userId || null
++    if (!session) return null
++    const user = await Database.userModel.findOne({
++      attributes: ['id'],
++      where: { id: session.userId, isActive: true },
++      transaction
++    })
++    return user?.id || null
 +  }
 +
-   /**
-    * Destroy all JWT sessions for the user that owns this refresh token
++  /**
++   * Destroy all JWT sessions only when the refresh token still authorizes the user.
     *
+    * @param {string} refreshToken
+    */
+   async invalidateAllSessionsForRefreshToken(refreshToken) {
+-    if (!refreshToken) return
+-
+-    const session = await Database.sessionModel.findOne({
+-      where: {
+-        [Op.or]: [{ refreshToken: refreshToken }, { lastRefreshToken: refreshToken }]
+-      }
++    if (typeof refreshToken !== 'string' || !refreshToken) return
++
++    await Database.sequelize.transaction({ type: Transaction.TYPES.IMMEDIATE }, async transaction => {
++      const userId = await this.getSessionUserIdForRefreshToken(refreshToken, transaction)
++      // Stale cookies may clean up only their own unrotated session.
++      await Database.sessionModel.destroy({ where: userId ? { userId } : { refreshToken }, transaction })
+     })
+-    if (!session) return
+-
+-    const numDeleted = await Database.sessionModel.destroy({ where: { userId: session.userId } })
+-    Logger.info(`[TokenManager] Invalidated all JWT sessions for user ${session.userId}, ${numDeleted} deleted`)
+   }
+
+   /**
 --- a/server/controllers/MeController.js
 +++ b/server/controllers/MeController.js
 @@ -1,3 +1,4 @@

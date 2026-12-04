@@ -518,18 +518,29 @@ def verify_logout_cookie_contract(client, account, data, credentials):
     database = data / 'config' / 'absdatabase.sqlite'
     check(database.is_file(), 'Packaged backend did not create its SQLite database')
 
-    def logout(route, label, cookie=None, expected=200):
-        headers = {'Cookie': 'auth_method=local'}
-        if cookie is not None:
-            headers['Cookie'] += f'; refresh_token={cookie}'
+    def logout(route, label, jar, expected=200):
+        headers = {'Cookie': '; '.join(f'{name}={value}' for name, value in jar.items())}
         response, body = client.request(label, 'POST', route, expected=expected,
                                         headers=headers, authenticated=False)
+        cookies = response_cookies(response)
+        for name, cookie in cookies.items():
+            if cookie.value and cookie['max-age'] != '0':
+                jar[name] = cookie.value
+            else:
+                jar.pop(name, None)
         if expected == 200:
-            cookies = response_cookies(response)
             for name in ('refresh_token', 'auth_method'):
-                check(name in cookies and not cookies[name].value and cookies[name]['expires'],
+                check(name in cookies and not cookies[name].value and cookies[name]['expires'] and name not in jar,
                       f'{label} did not expire its authentication cookies')
             check(json.loads(body) == {'redirect_url': None}, f'{label} returned an unexpected logout response')
+        else:
+            check(not {'refresh_token', 'auth_method'}.intersection(cookies),
+                  f'{label} changed the authentication cookies needed for retry')
+
+    def browser(cookie=None):
+        if cookie is None:
+            return {'auth_method': 'local'}
+        return {'auth_method': 'local', 'refresh_token': cookie}
 
     unknown = secrets.token_urlsafe(32)
     credentials.append(unknown)
@@ -546,8 +557,8 @@ def verify_logout_cookie_contract(client, account, data, credentials):
             # A sibling refresh session distinguishes a single-device logout from allDevices.
             _, sibling = login_for_logout(client, account, credentials)
             original_count = session_count()
-            logout(route, 'Logout without a refresh cookie')
-            logout(route, 'Logout with an unknown refresh cookie', unknown)
+            logout(route, 'Logout without a refresh cookie', browser())
+            logout(route, 'Logout with an unknown refresh cookie', browser(unknown))
             check(has_session(sibling) and session_count() == original_count,
                   'Logout without a matching refresh cookie changed existing sessions')
 
@@ -558,15 +569,20 @@ def verify_logout_cookie_contract(client, account, data, credentials):
                     'UPDATE sessions SET expiresAt = ? WHERE refreshToken = ?', ('2000-01-01 00:00:00 +00:00', cookie))
                 check(updated.rowcount == 1, 'Could not expire the synthetic refresh session')
 
-            logout(route, 'Logout with an expired refresh session', cookie)
+            logout(route, 'Logout with an expired refresh session', browser(cookie))
             check(not has_session(cookie), 'Logout did not delete the expired refresh session')
-            remaining_count = original_count if route == '/logout' else 0
-            check(session_count() == remaining_count, 'Logout revoked the wrong number of sessions')
-            logout(route, 'Repeat logout with a revoked refresh cookie', cookie)
-            check(session_count() == remaining_count, 'Repeat logout changed existing sessions')
+            check(has_session(sibling) and session_count() == original_count,
+                  'An expired refresh cookie changed other sessions')
+            logout(route, 'Repeat logout with a revoked refresh cookie', browser(cookie))
+            check(has_session(sibling) and session_count() == original_count, 'Repeat logout changed existing sessions')
+            print(f'PASS {route}: absent, unknown, expired and revoked cookies returned 200 and preserved other sessions.')
 
+        for route in ('/logout', '/logout?allDevices=1'):
+            _, sibling = login_for_logout(client, account, credentials)
+            original_count = session_count()
             _, cookie = login_for_logout(client, account, credentials)
             check(has_session(cookie), 'New login did not persist a refresh session for the failure test')
+            jar = browser(cookie)
             with connection:
                 connection.execute("""
                     CREATE TRIGGER smoke_logout_delete_failure BEFORE DELETE ON sessions
@@ -575,17 +591,19 @@ def verify_logout_cookie_contract(client, account, data, credentials):
                     END
                 """)
             try:
-                logout(route, 'Logout when SQLite rejects session deletion', cookie, expected=500)
-                check(has_session(cookie) and session_count() == remaining_count + 1,
-                      'Failed logout unexpectedly removed a refresh session')
+                logout(route, 'Logout when SQLite rejects session deletion', jar, expected=500)
+                check(jar == browser(cookie) and has_session(cookie) and has_session(sibling) and
+                      session_count() == original_count + 1,
+                      'Failed logout changed a browser cookie or a refresh session')
             finally:
                 with connection:
                     connection.execute('DROP TRIGGER smoke_logout_delete_failure')
-            logout(route, 'Retry logout after restoring SQLite session writes', cookie)
-            check(not has_session(cookie) and session_count() == remaining_count,
+            logout(route, 'Retry logout after restoring SQLite session writes', jar)
+            expected_count = original_count if route == '/logout' else 0
+            check(not has_session(cookie) and session_count() == expected_count,
                   'A successful retry revoked the wrong refresh sessions')
-            print(f'PASS {route}: absent, unknown, expired and revoked cookies returned 200; '
-                  'SQLite rejection returned 500 with no deletion and retry returned 200.')
+            print(f'PASS {route}: SQLite rejection returned 500, browser cookies and DB state stayed intact, '
+                  'and a retry using the same cookie jar returned 200 with the expected revocation scope.')
 
 
 def verify_logout_ends_read(client, item, account, sample, credentials):
@@ -886,7 +904,7 @@ def main():
     if args.verify_m1:
         print('PASS: rejected invalid sign-in, corrupt and oversized media, cleaned interrupted uploads, preserved metadata on rescan and prevented duplicate collection members.')
     if args.verify_logout or args.verify_m1:
-        print('PASS: no-cookie, unknown, expired and revoked logout cleared cookies in both modes; failed SQLite deletes returned 500 and retries revoked the sessions.')
+        print('PASS: stale logout kept other sessions; failed SQLite deletes retained retry cookies; retries revoked only the authorized sessions.')
     if args.verify_playback_order:
         print('PASS: confirmed ordered progress, restart invalidation, deletion tombstones, logout and library-access revocation.')
     if args.verify_lease_expiry:
