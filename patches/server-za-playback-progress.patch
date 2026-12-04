@@ -215,6 +215,24 @@
      Logger.info('[Server] Watcher Closed')
      await SocketAuthority.close()
      Logger.info('[Server] Closing HTTP Server')
+--- a/server/auth/OidcAuthStrategy.js
++++ b/server/auth/OidcAuthStrategy.js
+@@ -394,14 +394,6 @@
+    */
+   getEndSessionUrl(req, idToken, authMethod) {
+-    // Logout trusts the auth_method cookie. getClient() throws when OpenID is not
+-    // configured, and that throw is outside the request promise, so it exits the process.
+-    let client
+-    try {
+-      client = this.getClient()
+-    } catch (error) {
+-      Logger.error(`[OidcAuth] Cannot build end session URL - ${error.message}`)
+-      return null
+-    }
++    const client = this.getClient()
+
+     if (client.issuer.end_session_endpoint && client.issuer.end_session_endpoint.length > 0) {
+       let postLogoutRedirectUri = null
 --- a/server/auth/TokenManager.js
 +++ b/server/auth/TokenManager.js
 @@ -1,4 +1,4 @@
@@ -1399,7 +1417,8 @@
 +    const { user } = req
 +    const authInfo = req.authInfo || {}
 +    const { loginSessionId, legacyAccessId } = authInfo
-+    if (!(await this.canUseLogin(user.id, loginSessionId))) return { status: 401 }
++    // Refresh older temporary credentials before opening a lease that must follow a login row.
++    if (legacyAccessId || !(await this.canUseLogin(user.id, loginSessionId))) return { status: 401 }
 
      const trackList = libraryItem.getTrackList(episodeId)
      const allowedTracks = await Promise.all(trackList.map((track) => inspectStoredPath(track.metadata?.path, 'file')))
@@ -1460,7 +1479,6 @@
 +      const session = new PlaybackSession()
 +      session.setData(libraryItem, user.id, mediaPlayer, deviceInfo, 0, episodeId)
 +      session.loginSessionId = loginSessionId
-+      session.legacyAccessId = legacyAccessId
 +
 +      const order = await withProgressOrder(Database.sequelize, this.progressKey(session),
 +        { kind: 'open', sessionId: session.id }, async (transaction) => {

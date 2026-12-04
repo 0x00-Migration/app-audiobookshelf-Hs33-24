@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
-import { cpSync, mkdtempSync, rmSync } from 'node:fs'
+import { cpSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -9,6 +9,7 @@ const root = fileURLToPath(new URL('../', import.meta.url))
 let temp
 let plugin
 let userStore
+let accountScript
 
 beforeAll(async () => {
   temp = mkdtempSync(join(tmpdir(), 'abs-client-error-'))
@@ -19,6 +20,7 @@ beforeAll(async () => {
   }
   plugin = (await import(pathToFileURL(join(temp, 'plugins/axios.js')).href)).default
   userStore = await import(pathToFileURL(join(temp, 'store/user.js')).href)
+  accountScript = readFileSync(join(temp, 'pages/account.vue'), 'utf8').match(/<script>([\s\S]*?)<\/script>/)[1]
 })
 
 afterAll(() => {
@@ -57,6 +59,69 @@ function setup(refresh) {
   plugin({ $axios, store, app: { router: { push() {} } } })
   return { onError, onRequest, onResponse, requests, versionRequests, state, store }
 }
+
+function logoutFixture(post) {
+  const simulatedWindow = { location: { href: 'https://app.example.invalid/account' } }
+  const account = new Function('window', accountScript.replace('export default', 'return'))(simulatedWindow)
+  const calls = []
+  const effects = []
+  const toast = []
+  const ctx = {
+    loggingOut: false,
+    $axios: { $post(url) { calls.push(url); return post() } },
+    $root: { socket: {
+      removeAllListeners() { effects.push('remove listeners') },
+      disconnect() { effects.push('disconnect') }
+    } },
+    $store: { commit(type, value) { effects.push([type, value]) } },
+    $router: { push(route) { effects.push(route) } },
+    $strings: { ToastUnknownError: 'Localized request failed' },
+    $toast: { error(message) { toast.push(message) } }
+  }
+  return { ctx, calls, effects, toast, simulatedWindow, logout: account.methods.logout.bind(ctx) }
+}
+
+test('failed desktop logout leaves local state intact and accepts a retry', async () => {
+  const first = Promise.withResolvers()
+  let response = first.promise
+  const { ctx, calls, effects, toast, logout } = logoutFixture(() => response)
+
+  const pending = logout(false)
+  await logout(false)
+  expect(ctx.loggingOut).toBe(true)
+  expect(calls).toEqual(['/logout'])
+  expect(effects).toEqual([])
+
+  first.reject(new Error('Synthetic logout failure'))
+  await pending
+  expect(ctx.loggingOut).toBe(false)
+  expect(toast).toEqual(['Localized request failed'])
+  expect(effects).toEqual([])
+
+  response = Promise.resolve({ redirect_url: null })
+  await logout(false)
+  expect(calls).toEqual(['/logout', '/logout'])
+  expect(ctx.loggingOut).toBe(false)
+  expect(effects).toEqual([
+    'remove listeners',
+    'disconnect',
+    ['user/setAccessToken', null],
+    ['libraries/setUserPlaylists', []],
+    ['libraries/setCollections', []],
+    '/login'
+  ])
+})
+
+test('confirmed all-device logout preserves the OpenID redirect', async () => {
+  const redirect = 'https://idp.example.invalid/sign-out'
+  const { ctx, calls, effects, simulatedWindow, logout } = logoutFixture(async () => ({ redirect_url: redirect }))
+  await logout(true)
+  expect(calls).toEqual(['/logout?allDevices=1'])
+  expect(ctx.loggingOut).toBe(false)
+  expect(effects).toContainEqual(['user/setAccessToken', null])
+  expect(effects).not.toContain('/login')
+  expect(simulatedWindow.location.href).toBe(redirect)
+})
 
 const viewer = { id: 'viewer', mediaProgress: [
   { id: 'row', userId: 'viewer', libraryItemId: 'book', currentTime: 20, progressRevision: 7 },

@@ -10,7 +10,9 @@ const require = createRequire(import.meta.url)
 // Use the served module order for the upstream Auth and Database cycle.
 require('../.dopame-build/server/server/Server.js')
 const Auth = require('../.dopame-build/server/server/Auth.js')
+const OidcAuthStrategy = require('../.dopame-build/server/server/auth/OidcAuthStrategy.js')
 const TokenManager = require('../.dopame-build/server/server/auth/TokenManager.js')
+const PlaybackSessionManager = require('../.dopame-build/server/server/managers/PlaybackSessionManager.js')
 const database = require('../.dopame-build/server/server/Database.js')
 
 const now = new Date('2030-01-01T00:00:00.000Z')
@@ -46,6 +48,36 @@ test('an unrelated or unresolved browser session keeps its own state', () => {
       session.lastRefreshTokenExpiresAt)).toBe(true)
   expect(manager.shouldKeepBrowserSession(session, session.lastRefreshToken, session.refreshToken,
       session.expiresAt)).toBe(true)
+})
+
+test('playback asks older temporary credentials to refresh before examining media', async () => {
+  const manager = Object.create(PlaybackSessionManager.prototype)
+  manager.canUseLogin = async () => {
+    throw new Error('A legacy temporary credential must refresh before checking login ownership')
+  }
+  const libraryItem = {
+    getTrackList() {
+      throw new Error('Media must not be examined before the credential is refreshed')
+    }
+  }
+  const authInfo = TokenManager.playbackAuthInfo({
+    type: 'access',
+    jti: 'dedd5fed-4217-45c0-b0d6-b02769b0564a'
+  })
+
+  expect(await manager.startSession({ user: { id: 'synthetic-reader' }, authInfo }, libraryItem, null, {}))
+    .toEqual({ status: 401 })
+})
+
+test('playback keeps checking media for API access and older static credentials', async () => {
+  const manager = Object.create(PlaybackSessionManager.prototype)
+  const libraryItem = { getTrackList: () => [] }
+  const user = { id: 'synthetic-reader' }
+
+  for (const payload of [{ type: 'api' }, { userId: user.id }]) {
+    const authInfo = TokenManager.playbackAuthInfo(payload)
+    expect(await manager.startSession({ user, authInfo }, libraryItem, null, {})).toEqual({ status: 404 })
+  }
 })
 
 test('normal browser renewal persists the rotated credential on the original login row', async () => {
@@ -106,7 +138,7 @@ test('normal browser renewal persists the rotated credential on the original log
 async function signOutWithStorageFault({
   failRevocation = false,
   failBrowserStore = false,
-  failProviderRedirect = false
+  providerLogout
 } = {}) {
   const auth = Object.create(Auth.prototype)
   let handler
@@ -116,7 +148,11 @@ async function signOutWithStorageFault({
     revoked = true
     return { keepBrowserSession: false }
   } }
-  auth.oidcAuthStrategy = { getEndSessionUrl() { throw new Error('local provider redirect failure') } }
+  auth.oidcAuthStrategy = Object.create(OidcAuthStrategy.prototype)
+  auth.oidcAuthStrategy.getClient = () => {
+    if (providerLogout === 'unavailable') throw new Error('local provider initialization failure')
+    return { issuer: {} }
+  }
   await auth.initAuthRoutes({
     get() {},
     post(path, callback) {
@@ -127,7 +163,7 @@ async function signOutWithStorageFault({
   const removed = []
   const req = {
     headers: {},
-    cookies: { auth_method: failProviderRedirect ? 'openid' : 'local', refresh_token: 'synthetic-browser-session' },
+    cookies: { auth_method: providerLogout ? 'openid' : 'local', refresh_token: 'synthetic-browser-session' },
     query: {},
     session: {},
     sessionID: 'original-session',
@@ -136,7 +172,7 @@ async function signOutWithStorageFault({
       callback(failBrowserStore ? new Error('local browser storage failure') : undefined)
     } },
     logout(callback) {
-      if (failProviderRedirect) return callback()
+      if (providerLogout) return callback()
       this.sessionID = 'replacement-session'
       callback(new Error('local Passport cleanup failure'))
     }
@@ -173,10 +209,18 @@ test('a committed revocation clears browser cookies and reports any remaining cl
   }
 })
 
-test('an unavailable provider redirect leaves local revocation successful and clears OIDC cookies', async () => {
-  const result = await signOutWithStorageFault({ failProviderRedirect: true })
+test('provider initialization failure leaves local revocation successful and flags incomplete OIDC logout', async () => {
+  const result = await signOutWithStorageFault({ providerLogout: 'unavailable' })
   expect(result.revoked).toBe(true)
   expect(result.status).toBe(200)
   expect(result.cookies).toEqual(['refresh_token', 'auth_method', 'openid_id_token'])
   expect(result.body).toEqual({ redirect_url: null, browser_cleanup_incomplete: true })
+})
+
+test('an OIDC provider without a logout endpoint can complete local sign-out without a redirect', async () => {
+  const result = await signOutWithStorageFault({ providerLogout: 'unsupported' })
+  expect(result.revoked).toBe(true)
+  expect(result.status).toBe(200)
+  expect(result.cookies).toEqual(['refresh_token', 'auth_method', 'openid_id_token'])
+  expect(result.body).toEqual({ redirect_url: null })
 })

@@ -673,26 +673,68 @@
      this.localAudioPlayer.set(null, this.audioTracks, false, startTime, false)
 --- a/pages/account.vue
 +++ b/pages/account.vue
-@@ -195,7 +195,6 @@
-     logout(allDevices = false) {
-       // Disconnect from socket
+@@ -192,39 +192,33 @@
+     updateLocalLanguage(lang) {
+       this.$setLanguageCode(lang)
+     },
+-    logout(allDevices = false) {
+-      // Disconnect from socket
++    async logout(allDevices = false) {
++      if (this.loggingOut) return
++      this.loggingOut = true
++      const url = allDevices ? '/logout?allDevices=1' : '/logout'
++      let logoutPayload
++      try {
++        logoutPayload = await this.$axios.$post(url)
++      } catch {
++        this.$toast.error(this.$strings.ToastUnknownError)
++        return
++      } finally {
++        this.loggingOut = false
++      }
++
        if (this.$root.socket) {
 -        console.log('Disconnecting from socket', this.$root.socket.id)
          this.$root.socket.removeAllListeners()
          this.$root.socket.disconnect()
        }
-@@ -219,8 +218,8 @@
-             this.$router.push('/login')
-           }
-         })
+-
+-      if (localStorage.getItem('token')) {
+-        localStorage.removeItem('token')
+-      }
++      this.$store.commit('user/setAccessToken', null)
+       this.$store.commit('libraries/setUserPlaylists', [])
+       this.$store.commit('libraries/setCollections', [])
+-
++
+-      this.loggingOut = true
+-      const url = allDevices ? '/logout?allDevices=1' : '/logout'
+-      this.$axios
+-        .$post(url)
+-        .then((logoutPayload) => {
+-          const redirect_url = logoutPayload.redirect_url
+-
+-          if (redirect_url) {
+-            window.location.href = redirect_url
+-          } else {
+-            this.$router.push('/login')
+-          }
+-        })
 -        .catch((error) => {
 -          console.error(error)
-+        .catch(() => {
-+          console.error('Logout failed')
-         })
-         .finally(() => {
-           this.loggingOut = false
-@@ -249,7 +248,7 @@
+-        })
+-        .finally(() => {
+-          this.loggingOut = false
+-        })
++      if (logoutPayload?.redirect_url) {
++        window.location.href = logoutPayload.redirect_url
++      } else {
++        this.$router.push('/login')
++      }
+     },
+     resetForm() {
+       this.password = null
+@@ -249,7 +243,7 @@
            this.resetForm()
          })
          .catch((error) => {
@@ -701,7 +743,7 @@
            let errorMessage = this.$strings.ToastUnknownError
            if (error.response?.data && typeof error.response.data === 'string') {
              errorMessage = error.response.data
-@@ -290,8 +289,8 @@
+@@ -290,8 +284,8 @@
          .then((data) => {
            this.ereaderDevicesUpdated(data.ereaderDevices)
          })
@@ -712,7 +754,7 @@
            this.$toast.error(this.$strings.ToastRemoveFailed)
          })
          .finally(() => {
-@@ -314,8 +313,8 @@
+@@ -314,8 +308,8 @@
            this.authSessionsPage = data.page ?? page
            this.authSessionsNumPages = data.numPages ?? 0
          })
@@ -723,7 +765,7 @@
          })
          .finally(() => {
            this.loadingAuthSessions = false
-@@ -355,8 +354,8 @@
+@@ -355,8 +349,8 @@
              this.loadAuthSessions(this.authSessionsPage)
            }
          })
