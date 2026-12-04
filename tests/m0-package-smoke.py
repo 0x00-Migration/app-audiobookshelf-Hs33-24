@@ -518,9 +518,8 @@ def verify_logout_cookie_contract(client, account, data, credentials):
     database = data / 'config' / 'absdatabase.sqlite'
     check(database.is_file(), 'Packaged backend did not create its SQLite database')
 
-    def logout(route, label, jar, expected=200, *, explicit_cookie=None):
+    def logout(route, label, jar, expected=200, *, explicit_cookie=None, preserve_browser=False):
         headers = {'Cookie': '; '.join(f'{name}={value}' for name, value in jar.items())}
-        conflicting_cookie = explicit_cookie is not None and jar.get('refresh_token') not in (None, explicit_cookie)
         if explicit_cookie is not None:
             headers['x-refresh-token'] = explicit_cookie
         response, body = client.request(label, 'POST', route, expected=expected,
@@ -532,7 +531,7 @@ def verify_logout_cookie_contract(client, account, data, credentials):
             else:
                 jar.pop(name, None)
         if expected == 200:
-            if conflicting_cookie:
+            if preserve_browser:
                 check(not {'refresh_token', 'auth_method'}.intersection(cookies),
                       f'{label} changed cookies from the other login')
             else:
@@ -549,9 +548,8 @@ def verify_logout_cookie_contract(client, account, data, credentials):
             return {'auth_method': 'local'}
         return {'auth_method': 'local', 'refresh_token': cookie}
 
-    def refresh(label, cookie, expected=200, *, explicit_cookie=None):
+    def refresh(label, cookie, expected=200, *, explicit_cookie=None, preserve_browser=False):
         headers = {'Cookie': f'refresh_token={cookie}'} if cookie else {}
-        conflicting_cookie = explicit_cookie is not None and cookie not in (None, explicit_cookie)
         if explicit_cookie is not None:
             headers['x-refresh-token'] = explicit_cookie
         response, body = client.request(label, 'POST', '/auth/refresh', expected=expected,
@@ -559,7 +557,7 @@ def verify_logout_cookie_contract(client, account, data, credentials):
         if expected == 200:
             cookies = response_cookies(response)
             user = json.loads(body)['user']
-            if conflicting_cookie:
+            if preserve_browser:
                 check('refresh_token' not in cookies, f'{label} changed the refresh cookie from the other login')
             else:
                 check('refresh_token' in cookies and cookies['refresh_token'].value,
@@ -568,7 +566,7 @@ def verify_logout_cookie_contract(client, account, data, credentials):
             access = user['accessToken']
             check(isinstance(access, str) and access and isinstance(current, str) and current,
                   f'{label} did not return the expected credentials')
-            if explicit_cookie is not None and not conflicting_cookie:
+            if explicit_cookie is not None and not preserve_browser:
                 check(current == cookies['refresh_token'].value, f'{label} returned conflicting refreshed credentials')
             credentials.extend([current, access])
             return current
@@ -576,6 +574,13 @@ def verify_logout_cookie_contract(client, account, data, credentials):
     unknown = secrets.token_urlsafe(32)
     credentials.append(unknown)
     with contextlib.closing(sqlite3.connect(database)) as connection:
+        def stored_login_id(cookie):
+            rows = connection.execute(
+                'SELECT id FROM sessions WHERE refreshToken = ? OR lastRefreshToken = ?', (cookie, cookie)
+            ).fetchall()
+            check(len(rows) <= 1, 'A fixture credential matched more than one login')
+            return rows[0][0] if rows else None
+
         def has_session(cookie):
             row, = connection.execute('SELECT COUNT(*) FROM sessions WHERE refreshToken = ?', (cookie,)).fetchone()
             return row == 1
@@ -639,19 +644,27 @@ def verify_logout_cookie_contract(client, account, data, credentials):
         _, sibling = login_for_logout(client, account, credentials)
         other_sessions = session_count()
         _, previous = login_for_logout(client, account, credentials)
+        login_id = stored_login_id(previous)
         current = refresh('Rotate the session refresh cookie', previous)
-        check(current != previous and has_session(current), 'Refresh did not rotate the persisted cookie')
-        check(refresh('Retry refresh with the previous cookie within its grace period', previous) == current,
-              'A previous cookie within grace did not identify the same current session')
-        logout('/logout', 'Single-device logout with the previous cookie within grace', browser(previous))
-        check(not has_session(current) and has_session(sibling) and session_count() == other_sessions,
+        check(login_id is not None and current != previous
+              and stored_login_id(current) == stored_login_id(previous) == login_id,
+              'Refresh did not rotate credentials on the original login row')
+        check(refresh('Continue the same browser login during rotation', current, explicit_cookie=previous) == current
+              and stored_login_id(current) == login_id,
+              'Grace-period renewal did not preserve browser continuity on the same login row')
+        previous, current = current, refresh('Rotate the browser credentials on the same login', previous,
+                                             explicit_cookie=current)
+        check(current != previous and stored_login_id(current) == stored_login_id(previous) == login_id,
+              'Renewal did not keep the browser on the original login row')
+        logout('/logout', 'Sign out the same browser login during rotation', browser(current), explicit_cookie=previous)
+        check(stored_login_id(current) is None and has_session(sibling) and session_count() == other_sessions,
               'Single-device logout with a previous cookie left the rotated session or removed another session')
         refresh('The rotated current cookie cannot refresh after logout', current, expected=401)
         refresh('The previous cookie cannot refresh after logout', previous, expected=401)
         sibling = refresh('Another login can still refresh after single-device logout', sibling)
         check(has_session(sibling), 'A sibling login lost its persisted refresh session')
-        print('PASS /logout rotation: the previous cookie inside grace revoked its session only; '
-              'both old and current cookies received 401 on refresh, and the sibling could still refresh.')
+        print('PASS /logout rotation: renewal updated the browser for the same login row; '
+              'sign-out cleared its cookies and revoked that row while retaining the sibling login.')
 
         _, previous = login_for_logout(client, account, credentials)
         current = refresh('Rotate a second synthetic session', previous)
@@ -699,16 +712,22 @@ def verify_logout_cookie_contract(client, account, data, credentials):
         def verify_credential_precedence():
             _, browser_cookie = login_for_logout(client, account, credentials)
             _, header_cookie = login_for_logout(client, account, credentials)
+            browser_id, header_id = stored_login_id(browser_cookie), stored_login_id(header_cookie)
+            check(browser_id is not None and header_id is not None and browser_id != header_id,
+                  'Expected separate login rows for the independent clients')
             # Normal explicit headers may be present alongside the same cookie.
             header_cookie = refresh('Refresh with the same header and cookie', header_cookie,
                                     explicit_cookie=header_cookie)
             refreshed = refresh('Refresh with a header for one login and cookie for another', browser_cookie,
-                                explicit_cookie=header_cookie)
-            check(has_session(refreshed) and has_session(browser_cookie) and not has_session(header_cookie),
+                                explicit_cookie=header_cookie, preserve_browser=True)
+            check(stored_login_id(refreshed) == header_id and stored_login_id(browser_cookie) == browser_id
+                  and not has_session(header_cookie),
                   'Conflicting refresh did not rotate the header-selected session only')
             jar = browser(browser_cookie)
-            logout('/logout', 'Logout with a header for one login and cookie for another', jar, explicit_cookie=refreshed)
-            check(jar == browser(browser_cookie) and has_session(browser_cookie) and not has_session(refreshed),
+            logout('/logout', 'Logout with a header for one login and cookie for another', jar,
+                   explicit_cookie=refreshed, preserve_browser=True)
+            check(jar == browser(browser_cookie) and stored_login_id(browser_cookie) == browser_id
+                  and stored_login_id(refreshed) is None,
                   'Conflicting logout did not revoke the header-selected session only')
             refresh('The header-selected login cannot refresh after logout', None, expected=401,
                     explicit_cookie=refreshed)

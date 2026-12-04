@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url'
 const require = createRequire(import.meta.url)
 // Use the served module order for the upstream Auth and Database cycle.
 require('../.dopame-build/server/server/Server.js')
+const Auth = require('../.dopame-build/server/server/Auth.js')
 const TokenManager = require('../.dopame-build/server/server/auth/TokenManager.js')
 const database = require('../.dopame-build/server/server/Database.js')
 
@@ -100,4 +101,82 @@ test('normal browser renewal persists the rotated credential on the original log
       rmSync(directory, { recursive: true, force: true })
     }
   }
+})
+
+async function signOutWithStorageFault({
+  failRevocation = false,
+  failBrowserStore = false,
+  failProviderRedirect = false
+} = {}) {
+  const auth = Object.create(Auth.prototype)
+  let handler
+  let revoked = false
+  auth.tokenManager = { async revokeLogin() {
+    if (failRevocation) throw new Error('local revocation storage failure')
+    revoked = true
+    return { keepBrowserSession: false }
+  } }
+  auth.oidcAuthStrategy = { getEndSessionUrl() { throw new Error('local provider redirect failure') } }
+  await auth.initAuthRoutes({
+    get() {},
+    post(path, callback) {
+      if (path === '/logout') handler = callback
+    }
+  })
+  const cookies = []
+  const removed = []
+  const req = {
+    headers: {},
+    cookies: { auth_method: failProviderRedirect ? 'openid' : 'local', refresh_token: 'synthetic-browser-session' },
+    query: {},
+    session: {},
+    sessionID: 'original-session',
+    sessionStore: { destroy(id, callback) {
+      removed.push(id)
+      callback(failBrowserStore ? new Error('local browser storage failure') : undefined)
+    } },
+    logout(callback) {
+      if (failProviderRedirect) return callback()
+      this.sessionID = 'replacement-session'
+      callback(new Error('local Passport cleanup failure'))
+    }
+  }
+  const res = {
+    status: 200,
+    clearCookie(name) { cookies.push(name) },
+    send(body) { this.body = body },
+    sendStatus(status) { this.status = status }
+  }
+  await handler(req, res)
+  return { status: res.status, body: res.body, revoked, cookies, removed, session: req.session }
+}
+
+test('a failed revocation retains the browser session and its retry cookies', async () => {
+  const result = await signOutWithStorageFault({ failRevocation: true })
+  expect(result.status).toBe(500)
+  expect(result.revoked).toBe(false)
+  expect(result.cookies).toEqual([])
+  expect(result.removed).toEqual([])
+})
+
+test('a committed revocation clears browser cookies and reports any remaining cleanup failure', async () => {
+  for (const failBrowserStore of [false, true]) {
+    const result = await signOutWithStorageFault({ failBrowserStore })
+    expect(result.status).toBe(200)
+    expect(result.revoked).toBe(true)
+    expect(result.removed).toEqual(['original-session'])
+    expect(result.session).toBeUndefined()
+    expect(result.cookies).toEqual(['connect.sid', 'refresh_token', 'auth_method'])
+    expect(result.body).toEqual(failBrowserStore
+      ? { redirect_url: null, browser_cleanup_incomplete: true }
+      : { redirect_url: null })
+  }
+})
+
+test('an unavailable provider redirect leaves local revocation successful and clears OIDC cookies', async () => {
+  const result = await signOutWithStorageFault({ failProviderRedirect: true })
+  expect(result.revoked).toBe(true)
+  expect(result.status).toBe(200)
+  expect(result.cookies).toEqual(['refresh_token', 'auth_method', 'openid_id_token'])
+  expect(result.body).toEqual({ redirect_url: null, browser_cleanup_incomplete: true })
 })

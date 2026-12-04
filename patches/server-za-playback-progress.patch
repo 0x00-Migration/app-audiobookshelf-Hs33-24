@@ -73,7 +73,7 @@
      )
 
      /**
-@@ -484,43 +490,45 @@
+@@ -484,43 +490,75 @@
       * Use ?allDevices=1 to destroy every session for this user instead of just the current one
       */
      router.post('/logout', async (req, res) => {
@@ -134,18 +134,48 @@
 +        // A distinct browser cookie can belong to a different login.
 +        if (keepBrowserSession) return res.send({ redirect_url: null })
 +
-+        await new Promise((resolve, reject) => {
-+          req.logout(error => error ? reject(error) : resolve())
-+        })
-+
 +        const authMethod = req.cookies.auth_method
 +        const openidLogout = authMethod === 'openid' || authMethod === 'openid-mobile'
-+        const logoutUrl = openidLogout ? this.oidcAuthStrategy.getEndSessionUrl(req, req.cookies.openid_id_token, authMethod) : null
++        const browserSessionId = req.sessionID
++        let browserCleanupIncomplete = false
++        let logoutUrl = null
 +
-+        // Keep the caller's refresh credential available if revocation fails.
++        try {
++          await new Promise((resolve, reject) => {
++            req.logout(error => error ? reject(error) : resolve())
++          })
++        } catch {
++          Logger.error('[Auth] Could not finish Passport logout, removing the original browser session')
++          // Regeneration may already have changed req.sessionID. Remove the original session
++          // and prevent express-session from saving replacement state with the response.
++          delete req.session
++          res.clearCookie('connect.sid', { path: '/' })
++          if (browserSessionId) {
++            try {
++              await new Promise((resolve, reject) => {
++                req.sessionStore.destroy(browserSessionId, error => error ? reject(error) : resolve())
++              })
++            } catch {
++              browserCleanupIncomplete = true
++              Logger.error('[Auth] Could not remove the browser session from its store')
++            }
++          }
++        }
++
++        if (openidLogout) {
++          try {
++            logoutUrl = this.oidcAuthStrategy.getEndSessionUrl(req, req.cookies.openid_id_token, authMethod)
++          } catch {
++            browserCleanupIncomplete = true
++            Logger.error('[Auth] Could not prepare identity provider logout')
++          }
++        }
++
++        // Revocation already succeeded. Expire the local cookies even if browser cleanup failed.
 +        res.clearCookie('refresh_token', { path: '/' })
 +        res.clearCookie('auth_method')
 +        if (openidLogout) res.clearCookie('openid_id_token')
++        if (browserCleanupIncomplete) return res.send({ redirect_url: logoutUrl, browser_cleanup_incomplete: true })
 +        res.send({ redirect_url: logoutUrl })
 +      } catch {
 +        Logger.error('[Auth] Logout could not complete')
