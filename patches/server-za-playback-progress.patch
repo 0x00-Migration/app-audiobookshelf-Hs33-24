@@ -11,7 +11,7 @@
 +  return {
 +    refreshToken: header || cookie,
 +    shouldReturnRefreshToken: Boolean(header),
-+    keepBrowserSession: Boolean(header && cookie && header !== cookie)
++    browserCookie: cookie
 +  }
 +}
 
@@ -42,20 +42,11 @@
 -        refreshToken = req.headers['x-refresh-token']
 -        shouldReturnRefreshToken = true
 -      }
-+      const { refreshToken, shouldReturnRefreshToken, keepBrowserSession } = readRefreshCredential(req)
++      const { refreshToken, shouldReturnRefreshToken } = readRefreshCredential(req)
 
        if (!refreshToken) {
          Logger.error(`[Auth] Failed to refresh token. No refresh token provided`)
-@@ -346,7 +348,7 @@
-
-       Logger.debug(`[Auth] refreshing token. shouldReturnRefreshToken: ${shouldReturnRefreshToken}`)
-
--      const refreshResponse = await this.tokenManager.handleRefreshToken(refreshToken, req, res)
-+      const refreshResponse = await this.tokenManager.handleRefreshToken(refreshToken, req, res, !keepBrowserSession)
-       if (refreshResponse.error) {
-         return res.status(401).json({ error: refreshResponse.error })
-       }
-@@ -484,43 +486,53 @@
+@@ -484,43 +486,54 @@
       * Use ?allDevices=1 to destroy every session for this user instead of just the current one
       */
      router.post('/logout', async (req, res) => {
@@ -80,8 +71,9 @@
 -        if (err) {
 -          res.sendStatus(500)
 +      try {
-+        const { refreshToken, keepBrowserSession } = readRefreshCredential(req)
++        const { refreshToken, browserCookie } = readRefreshCredential(req)
 +        const allDevices = req.query.allDevices === '1'
++        let keepBrowserSession = this.tokenManager.shouldKeepBrowserSession(null, refreshToken, browserCookie)
 +        let userId = (await this.tokenManager.findActiveSessionForRefreshToken(refreshToken))?.userId
 +        if (!userId && !keepBrowserSession) userId = req.user?.id
 +        if (!userId && !keepBrowserSession) {
@@ -96,12 +88,12 @@
 +        }
 +        if (userId) await this.onLogout?.(userId)
 +
-+        if (allDevices) {
-+          await this.tokenManager.invalidateAllSessionsForRefreshToken(refreshToken)
-+        } else if (refreshToken) {
-+          if (!(await this.tokenManager.invalidateRefreshToken(refreshToken))) {
-+            return res.sendStatus(500)
-+          }
++        if (allDevices || refreshToken) {
++          const revocation = allDevices
++            ? await this.tokenManager.invalidateAllSessionsForRefreshToken(refreshToken, browserCookie)
++            : await this.tokenManager.invalidateRefreshToken(refreshToken, browserCookie)
++          if (!revocation) return res.sendStatus(500)
++          keepBrowserSession = revocation.keepBrowserSession
          } else {
 -          const authMethod = req.cookies.auth_method
 -
@@ -227,19 +219,7 @@
 
      return {
        accessToken: newAccessToken,
-@@ -345,9 +349,10 @@
-    * @param {string} refreshToken
-    * @param {import('express').Request} req
-    * @param {import('express').Response} res
-+   * @param {boolean} updateCookie - whether the browser cookie belongs to this login
-    * @returns {Promise<{ accessToken?:string, refreshToken?:string, user?:import('../models/User'), error?:string }>}
-    */
--  async handleRefreshToken(refreshToken, req, res) {
-+  async handleRefreshToken(refreshToken, req, res, updateCookie = true) {
-     try {
-       // Verify the refresh token
-       const decoded = jwt.verify(refreshToken, TokenManager.TokenSecret)
-@@ -359,9 +364,10 @@
+@@ -359,9 +363,10 @@
          }
        }
 
@@ -252,7 +232,7 @@
          }
        })
 
-@@ -370,12 +376,19 @@
+@@ -370,12 +375,19 @@
          return {
            error: 'Invalid refresh token'
          }
@@ -273,7 +253,7 @@
            isGracePeriod = true
            Logger.debug(`[TokenManager] Grace period hit for user ${session.userId}`)
          } else {
-@@ -384,16 +397,6 @@
+@@ -384,16 +396,6 @@
              error: 'Invalid refresh token'
            }
          }
@@ -290,20 +270,22 @@
        }
 
        const user = await Database.userModel.getUserById(decoded.userId)
-@@ -408,17 +411,24 @@
+@@ -408,17 +410,27 @@
          // Return the already rotated refresh token store in the database,
          // and generate a new access token without changing the refresh token
          // again
 +        // Recheck the stored session after the asynchronous user lookup.
 +        const activeSession = await Database.sessionModel.findOne({
-+          attributes: ['refreshToken'],
++          attributes: ['refreshToken', 'expiresAt', 'lastRefreshToken', 'lastRefreshTokenExpiresAt'],
 +          where: { id: session.id, ...this.activeRefreshSessionWhere(user.id, refreshToken) }
 +        })
 +        if (!activeSession) return { error: 'Invalid refresh token' }
 +
          const accessToken = this.generateTempAccessToken(user)
 -        this.setRefreshTokenCookie(req, res, session.refreshToken)
-+        if (updateCookie) this.setRefreshTokenCookie(req, res, activeSession.refreshToken)
++        if (!this.shouldKeepBrowserSession(activeSession, refreshToken, req.cookies?.refresh_token)) {
++          this.setRefreshTokenCookie(req, res, activeSession.refreshToken)
++        }
 
          return {
            accessToken,
@@ -314,18 +296,28 @@
        }
 
 -      const newTokens = await this.rotateTokensForSession(session, user, req, res)
++      const updateCookie = !this.shouldKeepBrowserSession(session, refreshToken, req.cookies?.refresh_token)
 +      const newTokens = await this.rotateTokensForSession(session, user, req, res, true, updateCookie)
        return {
          accessToken: newTokens.accessToken,
          refreshToken: newTokens.refreshToken,
-@@ -503,23 +513,55 @@
+@@ -503,23 +515,71 @@
      return null
    }
 
 -  /**
 -   * Destroy all JWT sessions for the user that owns this refresh token
-+  activeRefreshSessionWhere(userId, refreshToken) {
-+    const now = new Date()
++  shouldKeepBrowserSession(session, refreshToken, browserCookie, now = new Date()) {
++    if (!browserCookie || browserCookie === refreshToken) return false
++    if (!session || !(session.expiresAt > now)) return true
++    // Current and unexpired previous tokens on the selected row represent the same browser login.
++    const previousIsActive = session.lastRefreshTokenExpiresAt > now
++    const matchesSession = credential => session.refreshToken === credential ||
++      (previousIsActive && session.lastRefreshToken === credential)
++    return !matchesSession(refreshToken) || !matchesSession(browserCookie)
++  }
++
++  activeRefreshSessionWhere(userId, refreshToken, now = new Date()) {
 +    return {
 +      userId,
 +      expiresAt: { [Op.gt]: now },
@@ -336,7 +328,7 @@
 +    }
 +  }
 +
-+  async findActiveSessionForRefreshToken(refreshToken, transaction) {
++  async findActiveSessionForRefreshToken(refreshToken, transaction, now = new Date()) {
 +    if (typeof refreshToken !== 'string' || !refreshToken) return null
 +    let decoded
 +    try {
@@ -347,8 +339,8 @@
 +    if (decoded.type !== 'refresh' || !decoded.userId) return null
 +
 +    const session = await Database.sessionModel.findOne({
-+      attributes: ['id', 'userId'],
-+      where: this.activeRefreshSessionWhere(decoded.userId, refreshToken),
++      attributes: ['id', 'userId', 'refreshToken', 'expiresAt', 'lastRefreshToken', 'lastRefreshTokenExpiresAt'],
++      where: this.activeRefreshSessionWhere(decoded.userId, refreshToken, now),
 +      transaction
 +    })
 +    if (!session) return null
@@ -364,20 +356,28 @@
 +   * Destroy all JWT sessions only when the refresh token still authorizes the user.
     *
     * @param {string} refreshToken
++   * @param {string} [browserCookie]
++   * @returns {Promise<{ keepBrowserSession: boolean }>}
     */
-   async invalidateAllSessionsForRefreshToken(refreshToken) {
+-  async invalidateAllSessionsForRefreshToken(refreshToken) {
 -    if (!refreshToken) return
 -
 -    const session = await Database.sessionModel.findOne({
 -      where: {
 -        [Op.or]: [{ refreshToken: refreshToken }, { lastRefreshToken: refreshToken }]
 -      }
-+    if (typeof refreshToken !== 'string' || !refreshToken) return
++  async invalidateAllSessionsForRefreshToken(refreshToken, browserCookie) {
++    if (typeof refreshToken !== 'string' || !refreshToken) {
++      return { keepBrowserSession: this.shouldKeepBrowserSession(null, refreshToken, browserCookie) }
++    }
 +
-+    await Database.sequelize.transaction({ type: Transaction.TYPES.IMMEDIATE }, async transaction => {
-+      const session = await this.findActiveSessionForRefreshToken(refreshToken, transaction)
++    return Database.sequelize.transaction({ type: Transaction.TYPES.IMMEDIATE }, async transaction => {
++      const now = new Date()
++      const session = await this.findActiveSessionForRefreshToken(refreshToken, transaction, now)
++      const keepBrowserSession = this.shouldKeepBrowserSession(session, refreshToken, browserCookie, now)
 +      // Stale cookies may clean up only their own unrotated session.
 +      await Database.sessionModel.destroy({ where: session ? { userId: session.userId } : { refreshToken }, transaction })
++      return { keepBrowserSession }
      })
 -    if (!session) return
 -
@@ -386,11 +386,14 @@
    }
 
    /**
-@@ -529,13 +571,17 @@
-    * @returns {Promise<boolean>}
+@@ -529,13 +589,21 @@
++   * @param {string} [browserCookie]
+-   * @returns {Promise<boolean>}
++   * @returns {Promise<{ keepBrowserSession: boolean } | false>}
     */
-   async invalidateRefreshToken(refreshToken) {
+-  async invalidateRefreshToken(refreshToken) {
 -    if (!refreshToken) {
++  async invalidateRefreshToken(refreshToken, browserCookie) {
 +    if (typeof refreshToken !== 'string' || !refreshToken) {
        Logger.error(`[TokenManager] No refresh token provided to invalidate`)
        return false
@@ -398,13 +401,17 @@
 
      try {
 -      const numDeleted = await Database.sessionModel.destroy({ where: { refreshToken: refreshToken } })
-+      const numDeleted = await Database.sequelize.transaction({ type: Transaction.TYPES.IMMEDIATE }, async transaction => {
-+        const session = await this.findActiveSessionForRefreshToken(refreshToken, transaction)
++      const { numDeleted, keepBrowserSession } = await Database.sequelize.transaction({ type: Transaction.TYPES.IMMEDIATE }, async transaction => {
++        const now = new Date()
++        const session = await this.findActiveSessionForRefreshToken(refreshToken, transaction, now)
++        const keepBrowserSession = this.shouldKeepBrowserSession(session, refreshToken, browserCookie, now)
 +        // Either valid alias identifies the same row. Outside grace only a matching current cookie may be cleaned up.
-+        return Database.sessionModel.destroy({ where: session ? { id: session.id } : { refreshToken }, transaction })
++        const numDeleted = await Database.sessionModel.destroy({ where: session ? { id: session.id } : { refreshToken }, transaction })
++        return { numDeleted, keepBrowserSession }
 +      })
        Logger.info(`[TokenManager] Refresh token invalidated, ${numDeleted} sessions deleted`)
-       return true
+-      return true
++      return { keepBrowserSession }
      } catch (error) {
 --- a/server/controllers/MeController.js
 +++ b/server/controllers/MeController.js
