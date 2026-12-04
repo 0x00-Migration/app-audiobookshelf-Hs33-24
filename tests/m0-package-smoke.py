@@ -518,8 +518,11 @@ def verify_logout_cookie_contract(client, account, data, credentials):
     database = data / 'config' / 'absdatabase.sqlite'
     check(database.is_file(), 'Packaged backend did not create its SQLite database')
 
-    def logout(route, label, jar, expected=200):
+    def logout(route, label, jar, expected=200, *, explicit_cookie=None):
         headers = {'Cookie': '; '.join(f'{name}={value}' for name, value in jar.items())}
+        conflicting_cookie = explicit_cookie is not None and jar.get('refresh_token') not in (None, explicit_cookie)
+        if explicit_cookie is not None:
+            headers['x-refresh-token'] = explicit_cookie
         response, body = client.request(label, 'POST', route, expected=expected,
                                         headers=headers, authenticated=False)
         cookies = response_cookies(response)
@@ -529,9 +532,13 @@ def verify_logout_cookie_contract(client, account, data, credentials):
             else:
                 jar.pop(name, None)
         if expected == 200:
-            for name in ('refresh_token', 'auth_method'):
-                check(name in cookies and not cookies[name].value and cookies[name]['expires'] and name not in jar,
-                      f'{label} did not expire its authentication cookies')
+            if conflicting_cookie:
+                check(not {'refresh_token', 'auth_method'}.intersection(cookies),
+                      f'{label} changed cookies from the other login')
+            else:
+                for name in ('refresh_token', 'auth_method'):
+                    check(name in cookies and not cookies[name].value and cookies[name]['expires'] and name not in jar,
+                          f'{label} did not expire its authentication cookies')
             check(json.loads(body) == {'redirect_url': None}, f'{label} returned an unexpected logout response')
         else:
             check(not {'refresh_token', 'auth_method'}.intersection(cookies),
@@ -542,16 +549,27 @@ def verify_logout_cookie_contract(client, account, data, credentials):
             return {'auth_method': 'local'}
         return {'auth_method': 'local', 'refresh_token': cookie}
 
-    def refresh(label, cookie, expected=200):
-        headers, body = client.request(label, 'POST', '/auth/refresh', expected=expected,
-                                       headers={'Cookie': f'refresh_token={cookie}'}, authenticated=False)
+    def refresh(label, cookie, expected=200, *, explicit_cookie=None):
+        headers = {'Cookie': f'refresh_token={cookie}'} if cookie else {}
+        conflicting_cookie = explicit_cookie is not None and cookie not in (None, explicit_cookie)
+        if explicit_cookie is not None:
+            headers['x-refresh-token'] = explicit_cookie
+        response, body = client.request(label, 'POST', '/auth/refresh', expected=expected,
+                                        headers=headers, authenticated=False)
         if expected == 200:
-            cookies = response_cookies(headers)
-            check('refresh_token' in cookies and cookies['refresh_token'].value,
-                  f'{label} did not set the current refresh cookie')
-            current = cookies['refresh_token'].value
-            access = json.loads(body)['user']['accessToken']
-            check(isinstance(access, str) and access, f'{label} did not return an access token')
+            cookies = response_cookies(response)
+            user = json.loads(body)['user']
+            if conflicting_cookie:
+                check('refresh_token' not in cookies, f'{label} changed the refresh cookie from the other login')
+            else:
+                check('refresh_token' in cookies and cookies['refresh_token'].value,
+                      f'{label} did not set the current refresh cookie')
+            current = user.get('refreshToken') if explicit_cookie is not None else cookies['refresh_token'].value
+            access = user['accessToken']
+            check(isinstance(access, str) and access and isinstance(current, str) and current,
+                  f'{label} did not return the expected credentials')
+            if explicit_cookie is not None and not conflicting_cookie:
+                check(current == cookies['refresh_token'].value, f'{label} returned conflicting refreshed credentials')
             credentials.extend([current, access])
             return current
 
@@ -653,6 +671,53 @@ def verify_logout_cookie_contract(client, account, data, credentials):
               'Current-cookie logout did not retain its single-session semantics')
         print('PASS /logout rotation boundary: the previous cookie outside grace left the current login intact; '
               'its current cookie refreshed and could then log out normally.')
+
+        def verify_expired_rotation():
+            _, sibling_cookie = login_for_logout(client, account, credentials)
+            for first_alias in ('previous', 'current'):
+                _, prior_cookie = login_for_logout(client, account, credentials)
+                active_cookie = refresh('Rotate the session before database expiration', prior_cookie)
+                check(refresh('Confirm the previous cookie is still within grace', prior_cookie) == active_cookie,
+                      'The previous cookie did not find the current session before expiration')
+                with connection:
+                    updated = connection.execute(
+                        'UPDATE sessions SET expiresAt = ? WHERE refreshToken = ? AND lastRefreshToken = ?',
+                        ('2000-01-01 00:00:00 +00:00', active_cookie, prior_cookie))
+                    check(updated.rowcount == 1, 'Could not expire the synthetic session without changing rotation grace')
+                aliases = [('previous', prior_cookie), ('current', active_cookie)]
+                if first_alias == 'current':
+                    aliases.reverse()
+                for label, selected_cookie in aliases:
+                    refresh(f'{label.capitalize()} cookie cannot refresh an expired stored session',
+                            selected_cookie, expected=401)
+                check(not has_session(active_cookie) and has_session(sibling_cookie),
+                      'Expired-session cleanup affected the wrong login')
+            refresh('The sibling can still refresh after the other sessions expired', sibling_cookie)
+            print('PASS refresh expiration: each cookie independently got 401 on an expired stored session during '
+                  'grace, regardless of which was presented first; the sibling login could still refresh.')
+
+        def verify_credential_precedence():
+            _, browser_cookie = login_for_logout(client, account, credentials)
+            _, header_cookie = login_for_logout(client, account, credentials)
+            # Normal explicit headers may be present alongside the same cookie.
+            header_cookie = refresh('Refresh with the same header and cookie', header_cookie,
+                                    explicit_cookie=header_cookie)
+            refreshed = refresh('Refresh with a header for one login and cookie for another', browser_cookie,
+                                explicit_cookie=header_cookie)
+            check(has_session(refreshed) and has_session(browser_cookie) and not has_session(header_cookie),
+                  'Conflicting refresh did not rotate the header-selected session only')
+            jar = browser(browser_cookie)
+            logout('/logout', 'Logout with a header for one login and cookie for another', jar, explicit_cookie=refreshed)
+            check(jar == browser(browser_cookie) and has_session(browser_cookie) and not has_session(refreshed),
+                  'Conflicting logout did not revoke the header-selected session only')
+            refresh('The header-selected login cannot refresh after logout', None, expected=401,
+                    explicit_cookie=refreshed)
+            refresh('The other browser login can still refresh', jar['refresh_token'])
+            print('PASS refresh and logout precedence: matching carriers work; with conflicting carriers both used '
+                  'the explicit header and preserved the other login and its browser cookies.')
+
+        verify_expired_rotation()
+        verify_credential_precedence()
 
 
 def verify_logout_ends_read(client, item, account, sample, credentials):
