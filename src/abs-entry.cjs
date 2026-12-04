@@ -47,7 +47,7 @@ function createClientRouter(webRoot) {
   return clientRouter
 }
 
-module.exports = async function startAudiobookshelf({ directories, webRoot, ffmpeg, ffprobe }) {
+module.exports = async function startAudiobookshelf({ directories, webRoot, ffmpeg, ffprobe, studyStore = null }) {
   process.env.NODE_ENV = 'production'
   process.env.BACKUP_PATH = directories.backups
   process.env.FFMPEG_PATH = ffmpeg
@@ -60,6 +60,7 @@ module.exports = async function startAudiobookshelf({ directories, webRoot, ffmp
   global.DopameWebRoot = webRoot
   global.DopameLibraryRoot = directories.library
   global.DopameTempRoot = directories.tmp
+  global.DopameStudyStore = studyStore
 
   const clientRouter = createClientRouter(webRoot)
   const starting = express()

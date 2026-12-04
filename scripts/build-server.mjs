@@ -55,7 +55,8 @@ try {
   ])
   await Promise.all([
     cp(join(project, 'src', 'progress-order.cjs'), join(staging, 'server', 'progress-order.cjs')),
-    cp(join(project, 'src', 'playback-lease.cjs'), join(staging, 'server', 'playback-lease.cjs'))
+    cp(join(project, 'src', 'playback-lease.cjs'), join(staging, 'server', 'playback-lease.cjs')),
+    cp(join(project, 'src', 'study-card-routes.cjs'), join(staging, 'server', 'study-card-routes.cjs'))
   ])
   for (const name of (await readdir(patches)).filter((name) => /^server-.*\.patch$/.test(name)).sort()) {
     const result = Bun.spawnSync(['patch', '-p1', '--batch', '--forward', '--fuzz=0'], {

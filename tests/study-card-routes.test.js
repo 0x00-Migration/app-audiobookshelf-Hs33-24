@@ -1,0 +1,286 @@
+import { afterEach, expect, test } from 'bun:test'
+import express from 'express'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { createServer, request } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { gzipSync } from 'node:zlib'
+import registerStudyCardRoutes from '../src/study-card-routes.cjs'
+
+const bookPath = '/items/:id/study-cards'
+const cardPath = bookPath + '/:cardId'
+const cardId = 'a9fe2994-3198-42bc-b672-64f7e971b311'
+const createdAt = new Date('2026-12-04T00:00:00Z')
+
+function fixture() {
+  const hooks = new Map()
+  const router = {
+    get: (path, handler) => hooks.set('GET ' + path, handler),
+    post: (path, handler) => hooks.set('POST ' + path, handler)
+  }
+  const tx = {}
+  const fetched = []
+  const writes = []
+  const user = {
+    id: 'user-1', createdAt, isActive: true, isLocked: false, type: 'user',
+    canAccess: true,
+    checkCanAccessLibraryItem(item) {
+      expect(item.media.id).toBe('media-1')
+      return this.canAccess
+    }
+  }
+  const media = { id: 'media-1', duration: 25, hasAudioTracks: true }
+  const item = {
+    id: 'book-1', createdAt, isBook: true, isMissing: false, isInvalid: false,
+    getMedia: async ({ transaction }) => {
+      expect(transaction).toBe(tx)
+      fetched.push('media')
+      return media
+    }
+  }
+  let open = false
+  const progress = { currentTime: 17.5, isFinished: false }
+  const database = {
+    sequelize: {
+      async transaction(run) {
+        open = true
+        try {
+          return await run(tx)
+        } finally {
+          open = false
+        }
+      }
+    },
+    userModel: {
+      async findByPk(id, { transaction }) {
+        expect(transaction).toBe(tx)
+        fetched.push('user')
+        return id === user.id ? user : null
+      }
+    },
+    libraryItemModel: {
+      async findByPk(id, { transaction }) {
+        expect(transaction).toBe(tx)
+        fetched.push('item')
+        return id === item.id ? item : null
+      }
+    },
+    mediaProgressModel: {
+      async findOne({ transaction, where, order }) {
+        expect(transaction).toBe(tx)
+        expect(where).toEqual({ userId: user.id, mediaItemType: 'book', mediaItemId: media.id })
+        expect(order).toEqual([['updatedAt', 'DESC'], ['id', 'ASC']])
+        fetched.push('progress')
+        return progress
+      }
+    }
+  }
+  const card = { id: cardId, question: 'Existing question', answer: 'Private answer', position: 17.5, createdAt: createdAt.getTime() }
+  const expectedScope = { userId: user.id, userCreatedAt: createdAt.getTime(), itemId: item.id, itemCreatedAt: createdAt.getTime() }
+  const sameCardOwner = (scope) => Object.entries(expectedScope).every(([key, value]) => scope[key] === value)
+  const store = {
+    list(scope, limit, cursor) {
+      expect(open).toBe(true)
+      expect(sameCardOwner(scope)).toBe(true)
+      expect([20, 50]).toContain(limit)
+      expect([null, cardId]).toContain(cursor)
+      return { cards: [card], nextCursor: null }
+    },
+    create(scope, data) {
+      expect(open).toBe(true)
+      expect(sameCardOwner(scope)).toBe(true)
+      writes.push(data)
+      return { ...card, ...data }
+    },
+    find(scope, id) {
+      expect(open).toBe(true)
+      return sameCardOwner(scope) && id === card.id ? card : null
+    }
+  }
+  globalThis.DopameStudyStore = store
+  registerStudyCardRoutes(router, database)
+
+  const call = async (route, options = {}) => {
+    const req = { user: { id: 'user-1' }, params: { id: 'book-1' }, query: {}, ...options }
+    const reply = { headers: {} }
+    const res = {
+      set(key, value) { reply.headers[key] = value; return res },
+      status(value) { reply.status = value; return res },
+      json(body) { reply.body = body; return res }
+    }
+    await hooks.get(route)(req, res)
+    expect(reply.headers['Cache-Control']).toBe('no-store')
+    return reply
+  }
+  return { user, item, media, progress, fetched, writes, call, card, store, database }
+}
+
+afterEach(() => { delete globalThis.DopameStudyStore })
+
+test('lists questions and creates cards at the fresh saved clock without disclosing answers', async () => {
+  const f = fixture()
+  const list = await f.call('GET ' + bookPath, { query: { limit: '50', cursor: cardId } })
+  expect(list.status).toBe(200)
+  expect(list.body).toEqual({ cards: [{ id: cardId, question: f.card.question, position: 17.5, createdAt: createdAt.getTime() }], nextCursor: null })
+  expect(f.fetched).toEqual(['user', 'item', 'media'])
+
+  const { status, body } = await f.call('POST ' + bookPath, { body: { question: '  <b>题</b>  ', answer: ' 🍎 '.repeat(300) } })
+  expect(status).toBe(201)
+  expect(f.writes).toEqual([{ question: '<b>题</b>', answer: ' 🍎 '.repeat(300).trim(), position: 17.5 }])
+  expect(f.fetched.slice(-4)).toEqual(['user', 'item', 'media', 'progress'])
+  expect(body).toEqual({ card: { id: cardId, question: '<b>题</b>', position: 17.5, createdAt: createdAt.getTime() } })
+})
+
+test('denies stale identity, policy revocation, missing books and card ownership mismatch', async () => {
+  const f = fixture()
+  const answer = 'GET ' + cardPath + '/answer'
+  const opts = { params: { id: 'book-1', cardId } }
+  expect((await f.call(answer, { ...opts, user: undefined })).status).toBe(401)
+  f.user.isLocked = true
+  expect((await f.call(answer, opts)).status).toBe(403)
+  f.user.isLocked = false
+  for (const type of ['guest', 'owner', 'USER', '', undefined, null]) {
+    f.user.type = type
+    expect((await f.call(answer, opts)).body).toEqual({ error: { code: 'FORBIDDEN' } })
+  }
+  expect(f.fetched.every((entry) => entry === 'user')).toBe(true)
+  for (const type of ['root', 'admin', 'user']) {
+    f.user.type = type
+    expect((await f.call(answer, opts)).body).toEqual({ answer: 'Private answer' })
+  }
+  f.user.isActive = false
+  expect((await f.call(answer, opts)).status).toBe(403)
+  f.user.isActive = true
+  f.user.canAccess = false
+  expect((await f.call(answer, opts)).status).toBe(404)
+  f.user.canAccess = true
+  f.item.isMissing = true
+  expect((await f.call(answer, opts)).status).toBe(404)
+  f.item.isMissing = false
+  f.item.isInvalid = true
+  expect((await f.call(answer, opts)).status).toBe(404)
+  f.item.isInvalid = false
+  f.item.isBook = false
+  expect((await f.call(answer, opts)).status).toBe(404)
+  f.item.isBook = true
+  expect((await f.call(answer, opts)).body).toEqual({ answer: 'Private answer' })
+  // Simulate an accidentally reused primary key. The new creation timestamp
+  // cannot resolve the former identity's cards.
+  f.user.createdAt = new Date(createdAt.getTime() + 1)
+  expect((await f.call(answer, opts)).body).toEqual({ error: { code: 'NOT_FOUND' } })
+})
+
+test('refuses invalid position on saved creation and on fresh media shortening', async () => {
+  const f = fixture()
+  const body = { question: 'Q', answer: 'A' }
+  for (const position of [null, -1, 25, Infinity, NaN]) {
+    f.progress.currentTime = position
+    expect((await f.call('POST ' + bookPath, { body })).body).toEqual({ error: { code: 'POSITION_UNAVAILABLE' } })
+  }
+  f.progress.currentTime = 0
+  f.progress.isFinished = true
+  expect((await f.call('POST ' + bookPath, { body })).status).toBe(409)
+  f.progress.isFinished = false
+  f.media.hasAudioTracks = false
+  expect((await f.call('POST ' + bookPath, { body })).status).toBe(409)
+  f.media.hasAudioTracks = true
+  expect((await f.call('POST ' + bookPath, { body })).body.card.position).toBe(0)
+  const position = 'GET ' + cardPath + '/position'
+  const opts = { params: { id: 'book-1', cardId } }
+  expect((await f.call(position, opts)).body).toEqual({ position: 17.5 })
+  f.media.duration = 17.5
+  expect((await f.call(position, opts)).body).toEqual({ error: { code: 'POSITION_UNAVAILABLE' } })
+})
+
+test('rejects ambiguous input and returns bounded error codes instead of exceptions', async () => {
+  const f = fixture()
+  for (const query of [{ limit: ['1', '2'] }, { limit: '51' }, { cursor: ['x'] }, { extra: 'x' }]) {
+    expect((await f.call('GET ' + bookPath, { query })).status).toBe(400)
+  }
+  for (const body of [
+    { question: 'Q', answer: 'A', position: 0 },
+    { question: ' ', answer: 'A' },
+    { question: '\uD800', answer: 'A' },
+    { question: 'Q', answer: 'te\0st' },
+    { question: '🥝'.repeat(501), answer: 'A' },
+    { question: 'Q', answer: '🥝'.repeat(2001) }
+  ]) {
+    expect((await f.call('POST ' + bookPath, { body })).status).toBe(400)
+  }
+  expect(f.fetched).toEqual([])
+  expect((await f.call('POST ' + bookPath, { body: { question: '🥝'.repeat(500), answer: '🥝'.repeat(2000) } })).status).toBe(201)
+
+  f.store.create = () => { throw Object.assign(new Error('private path'), { code: 'CARD_LIMIT' }) }
+  expect((await f.call('POST ' + bookPath, { body: { question: 'Q', answer: 'A' } })).body).toEqual({ error: { code: 'CARD_LIMIT' } })
+  f.store.create = () => { throw Object.assign(new Error('private input'), { code: 'INVALID_PARAMETERS' }) }
+  const invalid = await f.call('POST ' + bookPath, { body: { question: 'Q', answer: 'A' } })
+  expect(invalid.status).toBe(400)
+  expect(invalid.body).toEqual({ error: { code: 'INVALID_INPUT' } })
+  f.store.list = () => { throw new Error('private path') }
+  expect((await f.call('GET ' + bookPath)).body).toEqual({ error: { code: 'STUDY_UNAVAILABLE' } })
+})
+
+test('Express card request pipeline blocks malformed, oversized, non-JSON and compressed bodies before auth and controller', async () => {
+  const f = fixture()
+  const app = express()
+  const authenticatedApi = express()
+  let authCalls = 0
+  app.use('/api' + bookPath, registerStudyCardRoutes.prepareRequest)
+  app.use(express.urlencoded({ extended: true, limit: '5mb' }))
+  app.use(express.json({ limit: '10mb' }))
+  app.use('/api', (req, res, next) => {
+    authCalls++
+    req.user = { id: f.user.id }
+    next()
+  }, authenticatedApi)
+  registerStudyCardRoutes(authenticatedApi, f.database)
+
+  const directory = mkdtempSync(join(tmpdir(), 'abs-card-http-'))
+  const socketPath = join(directory, 'http')
+  const server = createServer(app)
+  const send = (body, contentType, contentEncoding) => new Promise((resolve, reject) => {
+    const headers = { 'Content-Type': contentType, 'Content-Length': Buffer.byteLength(body) }
+    if (contentEncoding) headers['Content-Encoding'] = contentEncoding
+    const req = request({ socketPath, method: 'POST', path: '/api/items/book-1/study-cards', headers }, (res) => {
+      const chunks = []
+      res.on('data', (chunk) => chunks.push(chunk))
+      res.once('error', reject)
+      res.once('end', () => resolve({ status: res.statusCode, headers: res.headers, text: Buffer.concat(chunks).toString('utf8') }))
+    })
+    req.setTimeout(3000, () => req.destroy(new Error('Study card request timed out')))
+    req.once('error', reject)
+    req.end(body)
+  })
+
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(socketPath, resolve)
+    })
+    const valid = JSON.stringify({ question: 'Q', answer: 'A' })
+    const rejected = [
+      ['{"question":"private-malformed","answer":', 'application/json'],
+      [JSON.stringify({ question: 'Q', answer: 'x'.repeat(32 * 1024) }), 'application/json'],
+      [valid, 'text/plain'],
+      [gzipSync(valid), 'application/json', 'gzip']
+    ]
+    for (const args of rejected) {
+      const { status, headers, text } = await send(...args)
+      expect(status).toBe(400)
+      expect(headers['cache-control']).toBe('no-store')
+      expect(headers['content-type']).toMatch(/^application\/json\b/)
+      expect(text).toBe('{"error":{"code":"INVALID_INPUT"}}')
+      expect(authCalls).toBe(0)
+      expect(f.fetched).toEqual([])
+      expect(f.writes).toEqual([])
+    }
+    const ok = await send(valid, 'application/json')
+    expect(ok.status).toBe(201)
+    expect(ok.headers['cache-control']).toBe('no-store')
+    expect(authCalls).toBe(1)
+    expect(f.writes).toEqual([{ question: 'Q', answer: 'A', position: 17.5 }])
+  } finally {
+    if (server.listening) await new Promise((resolve) => server.close(resolve))
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
