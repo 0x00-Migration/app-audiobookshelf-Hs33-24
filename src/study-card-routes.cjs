@@ -4,6 +4,7 @@ const bookPath = '/items/:id/study-cards'
 const cardPath = bookPath + '/:cardId'
 const itemIdPattern = /^[a-zA-Z0-9_-]{1,64}$/
 const cardIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+const studyCardAccountTypes = new Set(['root', 'admin', 'user'])
 const parseCardJson = express.json({ limit: '32kb', inflate: false })
 const errorStatuses = new Map([
   ['UNAUTHENTICATED', 401],
@@ -105,7 +106,7 @@ function registerStudyCardRoutes(router, database) {
 
       const value = await database.sequelize.transaction(async (transaction) => {
         const user = await database.userModel.findByPk(authenticatedId, { transaction })
-        if (!user || !user.isActive || user.isLocked || user.isGuest) fail('FORBIDDEN')
+        if (!user || !user.isActive || user.isLocked || !studyCardAccountTypes.has(user.type)) fail('FORBIDDEN')
 
         const item = await database.libraryItemModel.findByPk(id, { transaction })
         if (!item?.isBook || item.isMissing || item.isInvalid) fail('NOT_FOUND')

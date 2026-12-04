@@ -119,7 +119,7 @@ index 0000000..834a50b
 +      const current = () => {
 +        const user = this.$store.state.user.user
 +        return this.value && this.generation === generation && this.contextKey === contextKey &&
-+          !!user?.isActive && !user.isLocked && user.type !== 'guest' && `${user.id}:${this.itemId}` === contextKey
++          !!user?.isActive && !user.isLocked && ['root', 'admin', 'user'].includes(user.type) && `${user.id}:${this.itemId}` === contextKey
 +      }
 +      try {
 +        const result = await request()
@@ -240,7 +240,7 @@ index 1125e26..4f510d9 100644
      },
 +    canUseStudyCards() {
 +      const user = this.$store.state.user.user
-+      return !!user?.id && user.isActive && !user.isLocked && user.type !== 'guest' && this.isBook && !!this.showPlayButton
++      return !!user?.id && user.isActive && !user.isLocked && ['root', 'admin', 'user'].includes(user.type) && this.isBook && !!this.showPlayButton
 +    },
 +    studyCardsContext() {
 +      return this.canUseStudyCards ? `${this.$store.state.user.user.id}:${this.libraryItemId}` : null

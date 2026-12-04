@@ -1,4 +1,10 @@
 import { afterEach, expect, test } from 'bun:test'
+import express from 'express'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { createServer, request } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { gzipSync } from 'node:zlib'
 import registerStudyCardRoutes from '../src/study-card-routes.cjs'
 
 const bookPath = '/items/:id/study-cards'
@@ -16,7 +22,7 @@ function fixture() {
   const fetched = []
   const writes = []
   const user = {
-    id: 'user-1', createdAt, isActive: true, isLocked: false, isGuest: false,
+    id: 'user-1', createdAt, isActive: true, isLocked: false, type: 'user',
     canAccess: true,
     checkCanAccessLibraryItem(item) {
       expect(item.media.id).toBe('media-1')
@@ -106,7 +112,7 @@ function fixture() {
     expect(reply.headers['Cache-Control']).toBe('no-store')
     return reply
   }
-  return { user, item, media, progress, fetched, writes, call, card, store }
+  return { user, item, media, progress, fetched, writes, call, card, store, database }
 }
 
 afterEach(() => { delete globalThis.DopameStudyStore })
@@ -133,9 +139,15 @@ test('denies stale identity, policy revocation, missing books and card ownership
   f.user.isLocked = true
   expect((await f.call(answer, opts)).status).toBe(403)
   f.user.isLocked = false
-  f.user.isGuest = true
-  expect((await f.call(answer, opts)).status).toBe(403)
-  f.user.isGuest = false
+  for (const type of ['guest', 'owner', 'USER', '', undefined, null]) {
+    f.user.type = type
+    expect((await f.call(answer, opts)).body).toEqual({ error: { code: 'FORBIDDEN' } })
+  }
+  expect(f.fetched.every((entry) => entry === 'user')).toBe(true)
+  for (const type of ['root', 'admin', 'user']) {
+    f.user.type = type
+    expect((await f.call(answer, opts)).body).toEqual({ answer: 'Private answer' })
+  }
   f.user.isActive = false
   expect((await f.call(answer, opts)).status).toBe(403)
   f.user.isActive = true
@@ -206,4 +218,69 @@ test('rejects ambiguous input and returns bounded error codes instead of excepti
   expect(invalid.body).toEqual({ error: { code: 'INVALID_INPUT' } })
   f.store.list = () => { throw new Error('private path') }
   expect((await f.call('GET ' + bookPath)).body).toEqual({ error: { code: 'STUDY_UNAVAILABLE' } })
+})
+
+test('Express card request pipeline blocks malformed, oversized, non-JSON and compressed bodies before auth and controller', async () => {
+  const f = fixture()
+  const app = express()
+  const authenticatedApi = express()
+  let authCalls = 0
+  app.use('/api' + bookPath, registerStudyCardRoutes.prepareRequest)
+  app.use(express.urlencoded({ extended: true, limit: '5mb' }))
+  app.use(express.json({ limit: '10mb' }))
+  app.use('/api', (req, res, next) => {
+    authCalls++
+    req.user = { id: f.user.id }
+    next()
+  }, authenticatedApi)
+  registerStudyCardRoutes(authenticatedApi, f.database)
+
+  const directory = mkdtempSync(join(tmpdir(), 'abs-card-http-'))
+  const socketPath = join(directory, 'http')
+  const server = createServer(app)
+  const send = (body, contentType, contentEncoding) => new Promise((resolve, reject) => {
+    const headers = { 'Content-Type': contentType, 'Content-Length': Buffer.byteLength(body) }
+    if (contentEncoding) headers['Content-Encoding'] = contentEncoding
+    const req = request({ socketPath, method: 'POST', path: '/api/items/book-1/study-cards', headers }, (res) => {
+      const chunks = []
+      res.on('data', (chunk) => chunks.push(chunk))
+      res.once('error', reject)
+      res.once('end', () => resolve({ status: res.statusCode, headers: res.headers, text: Buffer.concat(chunks).toString('utf8') }))
+    })
+    req.setTimeout(3000, () => req.destroy(new Error('Study card request timed out')))
+    req.once('error', reject)
+    req.end(body)
+  })
+
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(socketPath, resolve)
+    })
+    const valid = JSON.stringify({ question: 'Q', answer: 'A' })
+    const rejected = [
+      ['{"question":"private-malformed","answer":', 'application/json'],
+      [JSON.stringify({ question: 'Q', answer: 'x'.repeat(32 * 1024) }), 'application/json'],
+      [valid, 'text/plain'],
+      [gzipSync(valid), 'application/json', 'gzip']
+    ]
+    for (const args of rejected) {
+      const { status, headers, text } = await send(...args)
+      expect(status).toBe(400)
+      expect(headers['cache-control']).toBe('no-store')
+      expect(headers['content-type']).toMatch(/^application\/json\b/)
+      expect(text).toBe('{"error":{"code":"INVALID_INPUT"}}')
+      expect(authCalls).toBe(0)
+      expect(f.fetched).toEqual([])
+      expect(f.writes).toEqual([])
+    }
+    const ok = await send(valid, 'application/json')
+    expect(ok.status).toBe(201)
+    expect(ok.headers['cache-control']).toBe('no-store')
+    expect(authCalls).toBe(1)
+    expect(f.writes).toEqual([{ question: 'Q', answer: 'A', position: 17.5 }])
+  } finally {
+    if (server.listening) await new Promise((resolve) => server.close(resolve))
+    rmSync(directory, { recursive: true, force: true })
+  }
 })

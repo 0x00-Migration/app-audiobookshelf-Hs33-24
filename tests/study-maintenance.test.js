@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { Database } from 'bun:sqlite'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
-import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { deflateRawSync, gunzipSync, gzipSync } from 'node:zlib'
@@ -244,5 +244,185 @@ test.skipIf(process.platform !== 'linux' || process.getuid?.() === 0)('ordinary 
   } finally {
     originalWal?.close()
     rmSync(sandbox, { recursive: true, force: true })
+  }
+})
+
+const ordinaryLinuxTest = test.skipIf(process.platform !== 'linux' || process.getuid?.() === 0)
+
+function prepareMaintenanceRoot(parent, name, { pair = true } = {}) {
+  const { openDataRoot } = require('../src/study-platform.cjs')
+  const { openStudyStore } = require('../src/study-store.cjs')
+  const root = join(parent, name)
+  mkdirSync(root, { mode: 0o700 })
+  for (const dir of ['config', 'metadata', 'library', 'backups', 'tmp']) mkdirSync(join(root, dir), { mode: 0o700 })
+  const primary = join(root, 'config', 'absdatabase.sqlite')
+  const cards = join(root, 'config', 'study.sqlite')
+  const library = join(root, 'library', 'fixture.mp3')
+  writeFileSync(library, 'isolated synthetic media', { mode: 0o600 })
+  writeFileSync(primary, '', { flag: 'wx', mode: 0o600 })
+  const db = new Database(primary)
+  const scope = { userId: randomUUID(), userCreatedAt: 100, itemId: randomUUID(), itemCreatedAt: 101 }
+  try {
+    db.exec('CREATE TABLE users(id TEXT PRIMARY KEY); CREATE TABLE libraryItems(id TEXT PRIMARY KEY); CREATE TABLE migrationsMeta(key TEXT PRIMARY KEY);')
+    db.run('INSERT INTO users VALUES (?)', scope.userId)
+    db.run('INSERT INTO libraryItems VALUES (?)', scope.itemId)
+  } finally {
+    db.close()
+  }
+  if (pair) {
+    const handle = openDataRoot(root)
+    const store = openStudyStore(handle)
+    try {
+      store.create(scope, { question: 'Question', answer: 'Answer', position: 3 })
+    } finally {
+      store.close()
+      handle.close()
+    }
+  }
+  return { root, primary, cards, library, archiveDir: join(root, 'backups', 'study') }
+}
+
+function maintenanceProbe() {
+  const { runStudyMaintenance } = require('../src/study-maintenance.cjs')
+  const inspected = []
+  return {
+    inspected,
+    run(command, fixture, archiveName, destination) {
+      return runStudyMaintenance([
+        command, '--root', fixture.root, '--archive', archiveName,
+        ...(destination ? ['--destination', destination] : [])
+      ], {
+        sourceAppVersion: '2.38.0',
+        inspectMain(path) {
+          const db = new Database(path, { readonly: true })
+          try {
+            expect(db.query('PRAGMA quick_check').get().quick_check).toBe('ok')
+          } finally {
+            db.close()
+          }
+          inspected.push(sha(readFileSync(path)))
+          return { databaseVersion: '2.38.0' }
+        }
+      })
+    }
+  }
+}
+
+function rootFacts(fixture) {
+  const { readGeneration } = require('../src/study-platform.cjs')
+  return {
+    primary: sha(readFileSync(fixture.primary)),
+    study: sha(readFileSync(fixture.cards)),
+    media: sha(readFileSync(fixture.library)),
+    generation: readGeneration(fixture.primary)
+  }
+}
+
+async function writeArchiveFixture(path, shape, primary, cards) {
+  const input = [openSync(primary, 'r'), openSync(cards, 'r')]
+  const output = openSync(path, 'wx', 0o600)
+  try {
+    await writeArchive(output, shape, {
+      'main.sqlite': { fd: input[0], size: shape.main.size },
+      'study.sqlite': { fd: input[1], size: shape.study.size }
+    })
+  } finally {
+    closeSync(output)
+    for (const fd of input) closeSync(fd)
+  }
+}
+
+ordinaryLinuxTest('offline restore rejects paired archives with an additional primary SQLite trigger or view', async () => {
+  const parent = mkdtempSync(join(tmpdir(), 'abs-study-reject-schema-'))
+  try {
+    const fixture = prepareMaintenanceRoot(parent, 'audiobookshelf')
+    const tool = maintenanceProbe()
+    expect(await tool.run('export', fixture, 'valid.tar.gz')).toBe(0)
+    expect(await tool.run('restore', fixture, 'valid.tar.gz', '.study-restore-valid')).toBe(0)
+    const before = rootFacts(fixture)
+    for (const [name, declaration] of [
+      ['trigger', 'CREATE TRIGGER unexpected AFTER INSERT ON users BEGIN SELECT 1; END;'],
+      ['view', 'CREATE VIEW unexpected AS SELECT id FROM users;']
+    ]) {
+      const tampered = join(parent, name + '.sqlite')
+      writeFileSync(tampered, readFileSync(fixture.primary), { flag: 'wx', mode: 0o600 })
+      const db = new Database(tampered)
+      try {
+        db.exec(declaration)
+      } finally {
+        db.close()
+      }
+      const bytes = readFileSync(tampered)
+      const shape = {
+        formatVersion: 1, pairId: before.generation, canonicalRootSha256: sha(fixture.root), sourceAppVersion: '2.38.0',
+        main: member(bytes, '2.38.0'), study: member(readFileSync(fixture.cards), 1)
+      }
+      const archive = join(fixture.archiveDir, name + '.tar.gz')
+      await writeArchiveFixture(archive, shape, tampered, fixture.cards)
+      const archiveDigest = sha(readFileSync(archive))
+      const parentEntries = readdirSync(parent).sort()
+      const inspections = tool.inspected.length
+      const destination = '.study-restore-reject-' + name
+      expect(await tool.run('restore', fixture, name + '.tar.gz', destination)).toBe(65)
+      expect(tool.inspected.slice(inspections)).toContain(sha(bytes))
+      expect(existsSync(join(parent, destination))).toBe(false)
+      expect(readdirSync(parent).sort()).toEqual(parentEntries)
+      expect(rootFacts(fixture)).toEqual(before)
+      expect(sha(readFileSync(archive))).toBe(archiveDigest)
+    }
+  } finally {
+    rmSync(parent, { recursive: true, force: true })
+  }
+})
+
+ordinaryLinuxTest('offline restore rejects a valid paired archive bound to a different data root', async () => {
+  const parent = mkdtempSync(join(tmpdir(), 'abs-study-reject-other-root-'))
+  try {
+    const source = prepareMaintenanceRoot(parent, 'source')
+    const target = prepareMaintenanceRoot(parent, 'target')
+    const tool = maintenanceProbe()
+    expect(await tool.run('export', source, 'own.tar.gz')).toBe(0)
+    expect(await tool.run('export', target, 'own.tar.gz')).toBe(0)
+    expect(await tool.run('restore', source, 'own.tar.gz', '.study-restore-source')).toBe(0)
+    expect(await tool.run('restore', target, 'own.tar.gz', '.study-restore-target')).toBe(0)
+    const valid = readFileSync(join(source.archiveDir, 'own.tar.gz'))
+    const moved = join(target.archiveDir, 'foreign.tar.gz')
+    writeFileSync(moved, valid, { flag: 'wx', mode: 0o600 })
+    const sourceBefore = rootFacts(source)
+    const targetBefore = rootFacts(target)
+    const parentEntries = readdirSync(parent).sort()
+    const inspections = tool.inspected.length
+    expect(await tool.run('restore', target, 'foreign.tar.gz', '.study-restore-reject-cross-root')).toBe(65)
+    expect(tool.inspected).toHaveLength(inspections)
+    expect(existsSync(join(parent, '.study-restore-reject-cross-root'))).toBe(false)
+    expect(readdirSync(parent).sort()).toEqual(parentEntries)
+    expect(rootFacts(source)).toEqual(sourceBefore)
+    expect(rootFacts(target)).toEqual(targetBefore)
+    expect(readFileSync(moved)).toEqual(valid)
+  } finally {
+    rmSync(parent, { recursive: true, force: true })
+  }
+})
+
+ordinaryLinuxTest('offline export refuses uninitialized and mismatched study roots without publishing', async () => {
+  const parent = mkdtempSync(join(tmpdir(), 'abs-study-reject-unpaired-'))
+  try {
+    const empty = prepareMaintenanceRoot(parent, 'empty', { pair: false })
+    const mismatch = prepareMaintenanceRoot(parent, 'mismatch')
+    const tool = maintenanceProbe()
+    const replacement = join(parent, 'unmarked.sqlite')
+    const originalEmpty = readFileSync(empty.primary)
+    writeFileSync(replacement, readFileSync(mismatch.primary), { flag: 'wx', mode: 0o600 })
+    renameSync(replacement, mismatch.primary)
+    const mismatchBefore = rootFacts(mismatch)
+    expect(mismatchBefore.generation).toBeNull()
+    expect(await tool.run('export', empty, 'refused.tar.gz')).not.toBe(0)
+    expect(await tool.run('export', mismatch, 'refused.tar.gz')).not.toBe(0)
+    expect(existsSync(join(empty.archiveDir, 'refused.tar.gz'))).toBe(false)
+    expect(existsSync(join(mismatch.archiveDir, 'refused.tar.gz'))).toBe(false)
+    expect(readFileSync(empty.primary)).toEqual(originalEmpty)
+    expect(rootFacts(mismatch)).toEqual(mismatchBefore)
+  } finally {
+    rmSync(parent, { recursive: true, force: true })
   }
 })
