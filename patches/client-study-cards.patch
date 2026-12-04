@@ -1,0 +1,338 @@
+diff --git a/components/modals/StudyCardsModal.vue b/components/modals/StudyCardsModal.vue
+new file mode 100644
+index 0000000..834a50b
+--- /dev/null
++++ b/components/modals/StudyCardsModal.vue
+@@ -0,0 +1,174 @@
++<template>
++  <modals-modal ref="modal" :value="value" name="study-cards" :width="560" :content-margin-top="0" aria-labelledby="study-cards-heading" @input="handleModal">
++    <section v-if="value" class="rounded-lg bg-bg p-4 shadow-md overflow-y-auto" style="max-height: 80vh">
++      <h2 id="study-cards-heading" class="text-xl font-semibold">{{ $strings.StudyCardsTitle }}</h2>
++      <p id="study-cards-position-hint" class="text-sm text-gray-300 mt-2">{{ $strings.StudyCardsPositionHint }}</p>
++
++      <form class="flex flex-col gap-2 mt-4 mb-4" aria-describedby="study-cards-position-hint" @submit.prevent="createCard">
++        <label for="study-cards-question" class="text-sm font-medium">{{ $strings.StudyCardsQuestion }}</label>
++        <textarea id="study-cards-question" v-model="question" maxlength="1000" rows="2" required :disabled="!!operation" class="w-full rounded-md bg-primary border border-gray-600 px-3 py-2"></textarea>
++        <label for="study-cards-answer" class="text-sm font-medium">{{ $strings.StudyCardsAnswer }}</label>
++        <textarea id="study-cards-answer" v-model="answer" maxlength="4000" rows="2" required :disabled="!!operation" class="w-full rounded-md bg-primary border border-gray-600 px-3 py-2"></textarea>
++        <ui-btn type="submit" small color="bg-success" class="self-start" :disabled="!!operation" :loading="operation === 'create'">{{ $strings.StudyCardsCreate }}</ui-btn>
++      </form>
++
++      <p v-if="failure" role="alert" class="text-sm text-warning mb-3">{{ $strings[failure] }}</p>
++      <p v-if="savedPosition !== null" role="status" class="text-sm mb-3">{{ $getString('StudyCardsSavedPosition', [$secondsToTimestamp(savedPosition, true)]) }}</p>
++
++      <p v-if="operation === 'list' && !cards.length" role="status" class="text-sm text-gray-300">{{ $strings.StudyCardsLoading }}</p>
++      <p v-else-if="!cards.length && !failure" class="text-sm text-gray-300">{{ $strings.StudyCardsEmpty }}</p>
++
++      <ul class="divide-y divide-white/10">
++        <li v-for="card in cards" :key="card.id" class="py-3">
++          <p class="font-mono text-xs text-gray-300">{{ $secondsToTimestamp(card.position, true) }}</p>
++          <p class="whitespace-pre-wrap break-words">{{ card.question }}</p>
++          <p v-if="revealedCardId === card.id" class="whitespace-pre-wrap break-words mt-2">{{ revealedAnswer }}</p>
++          <div class="flex flex-wrap gap-2 mt-2">
++            <ui-btn type="button" small :disabled="!!operation" @click="toggleAnswer(card)">
++              {{ revealedCardId === card.id ? $strings.StudyCardsHideAnswer : $strings.StudyCardsRevealAnswer }}
++            </ui-btn>
++            <ui-btn type="button" small :disabled="!!operation" @click="locate(card)">{{ $strings.StudyCardsLocate }}</ui-btn>
++          </div>
++        </li>
++      </ul>
++
++      <ui-btn v-if="nextCursor" type="button" small class="mt-2" :disabled="!!operation" @click="loadCards(nextCursor)">{{ $strings.StudyCardsLoadMore }}</ui-btn>
++    </section>
++  </modals-modal>
++</template>
++
++<script>
++const errorLabels = {
++  INVALID_INPUT: 'StudyCardsInvalidInput',
++  UNAUTHENTICATED: 'StudyCardsNoAccess',
++  FORBIDDEN: 'StudyCardsNoAccess',
++  NOT_FOUND: 'StudyCardsNoAccess',
++  POSITION_UNAVAILABLE: 'StudyCardsPositionUnavailable',
++  CARD_LIMIT: 'StudyCardsLimit',
++  STUDY_BUSY: 'StudyCardsBusy',
++  STUDY_UNAVAILABLE: 'StudyCardsUnavailable'
++}
++
++export default {
++  props: {
++    value: Boolean,
++    contextKey: { type: String, required: true },
++    itemId: { type: String, required: true }
++  },
++  data() {
++    return {
++      generation: 0,
++      cards: [],
++      nextCursor: null,
++      question: '',
++      answer: '',
++      revealedCardId: null,
++      revealedAnswer: '',
++      operation: null,
++      failure: null,
++      savedPosition: null
++    }
++  },
++  computed: {
++    endpoint() {
++      return `/api/items/${encodeURIComponent(this.itemId)}/study-cards`
++    }
++  },
++  watch: {
++    value(open) {
++      this.reset()
++      if (open) this.loadCards()
++    }
++  },
++  created() {
++    if (this.value) this.loadCards()
++  },
++  beforeDestroy() {
++    this.reset()
++    if (this.$store.state.openModal === 'study-cards') this.$refs.modal?.setHide()
++  },
++  methods: {
++    reset() {
++      this.generation++
++      this.cards = []
++      this.nextCursor = null
++      this.question = ''
++      this.answer = ''
++      this.revealedCardId = null
++      this.revealedAnswer = ''
++      this.operation = null
++      this.failure = null
++      this.savedPosition = null
++    },
++    handleModal(open) {
++      if (!open) this.reset()
++      this.$emit('input', open)
++    },
++    async run(operation, request, accept) {
++      if (this.operation || !this.value) return
++      const generation = this.generation
++      const contextKey = this.contextKey
++      this.operation = operation
++      this.failure = null
++      const current = () => {
++        const user = this.$store.state.user.user
++        return this.value && this.generation === generation && this.contextKey === contextKey &&
++          !!user?.isActive && !user.isLocked && user.type !== 'guest' && `${user.id}:${this.itemId}` === contextKey
++      }
++      try {
++        const result = await request()
++        if (current()) accept(result)
++      } catch (error) {
++        if (!current()) return
++        const code = error?.response?.data?.error?.code
++        if (['UNAUTHENTICATED', 'FORBIDDEN', 'NOT_FOUND'].includes(code) || error?.response?.status === 401) this.reset()
++        this.failure = Object.hasOwn(errorLabels, code) ? errorLabels[code] : 'StudyCardsUnavailable'
++      } finally {
++        if (current()) this.operation = null
++      }
++    },
++    loadCards(cursor) {
++      const params = cursor ? { cursor } : {}
++      return this.run('list', () => this.$axios.$get(this.endpoint, { params }), (result) => {
++        const existing = new Set(this.cards.map((card) => card.id))
++        this.cards = cursor ? [...this.cards, ...result.cards.filter((card) => !existing.has(card.id))] : result.cards
++        this.nextCursor = result.nextCursor
++      })
++    },
++    createCard() {
++      const question = this.question.trim()
++      const answer = this.answer.trim()
++      if (!question || !answer || Array.from(question).length > 500 || Array.from(answer).length > 2000) {
++        this.failure = 'StudyCardsInvalidInput'
++        return
++      }
++      return this.run('create', () => this.$axios.$post(this.endpoint, { question, answer }), ({ card }) => {
++        this.question = ''
++        this.answer = ''
++        this.savedPosition = card.position
++        // The newly created card remains directly available even if its ID
++        // sorts beyond the first page. A later list page can deduplicate it.
++        this.cards = [card, ...this.cards]
++      })
++    },
++    toggleAnswer(card) {
++      if (this.revealedCardId === card.id) {
++        this.revealedCardId = null
++        this.revealedAnswer = ''
++        return
++      }
++      this.revealedCardId = null
++      this.revealedAnswer = ''
++      this.run('answer', () => this.$axios.$get(`${this.endpoint}/${encodeURIComponent(card.id)}/answer`), ({ answer }) => {
++        this.revealedCardId = card.id
++        this.revealedAnswer = answer
++      })
++    },
++    locate(card) {
++      this.run('position', () => this.$axios.$get(`${this.endpoint}/${encodeURIComponent(card.id)}/position`), ({ position }) => {
++        this.$emit('locate', { position, contextKey: this.contextKey })
++      })
++    }
++  }
++}
++</script>
+diff --git a/pages/item/_id/index.vue b/pages/item/_id/index.vue
+index 1125e26..4f510d9 100644
+--- a/pages/item/_id/index.vue
++++ b/pages/item/_id/index.vue
+@@ -80,7 +80,7 @@
+           </div>
+ 
+           <!-- Icon buttons -->
+-          <div class="flex items-center justify-center md:justify-start pt-4">
++          <div class="flex flex-wrap items-center gap-y-2 justify-center md:justify-start pt-4">
+             <ui-btn v-if="showPlayButton" :disabled="isStreaming" color="bg-success" :padding-x="4" small class="flex items-center h-9 mr-2" @click="playItem">
+               <span v-show="!isStreaming" class="material-symbols fill text-2xl -ml-2 pr-1 text-white">&#xe037;</span>
+               {{ isStreaming ? $strings.ButtonPlaying : $strings.ButtonPlay }}
+@@ -96,6 +96,10 @@
+               {{ $strings.ButtonRead }}
+             </ui-btn>
+ 
++            <ui-btn v-if="canUseStudyCards" type="button" small class="h-9 mr-2" @click="showStudyCardsModal = true">
++              {{ $strings.StudyCardsTitle }}
++            </ui-btn>
++
+             <ui-tooltip v-if="showQueueBtn" :text="isQueued ? $strings.ButtonQueueRemoveItem : $strings.ButtonQueueAddItem" direction="top">
+               <ui-icon-btn :icon="isQueued ? 'playlist_add_check' : 'playlist_play'" :bg-color="isQueued ? 'bg-primary' : 'bg-success/60'" class="mx-0.5" :class="isQueued ? 'text-success' : ''" @click="queueBtnClick" />
+             </ui-tooltip>
+@@ -143,6 +147,12 @@
+ 
+     <modals-podcast-episode-feed v-model="showPodcastEpisodeFeed" :library-item="libraryItem" :episodes="podcastFeedEpisodes" :download-queue="episodeDownloadsQueued" :episodes-downloading="episodesDownloading" />
+     <modals-bookmarks-modal v-model="showBookmarksModal" :bookmarks="bookmarks" :playback-rate="1" :library-item-id="libraryItemId" hide-create @select="selectBookmark" />
++    <modals-study-cards-modal
++      v-model="showStudyCardsModal"
++      :context-key="studyCardsContext || ''"
++      :item-id="libraryItemId"
++      @locate="locateStudyCard"
++    />
+   </div>
+ </template>
+ 
+@@ -181,10 +191,18 @@ export default {
+       episodesDownloading: [],
+       episodeDownloadsQueued: [],
+       showBookmarksModal: false,
++      showStudyCardsModal: false,
++      studyCardsContextGeneration: 0,
+       isDescriptionClamped: false,
+       showFullDescription: false
+     }
+   },
++  watch: {
++    studyCardsContext() {
++      this.showStudyCardsModal = false
++      this.studyCardsContextGeneration++
++    }
++  },
+   computed: {
+     userToken() {
+       return this.$store.getters['user/getToken']
+@@ -233,6 +251,13 @@ export default {
+       if (this.isPodcast) return this.podcastEpisodes.length
+       return this.tracks.length
+     },
++    canUseStudyCards() {
++      const user = this.$store.state.user.user
++      return !!user?.id && user.isActive && !user.isLocked && user.type !== 'guest' && this.isBook && !!this.showPlayButton
++    },
++    studyCardsContext() {
++      return this.canUseStudyCards ? `${this.$store.state.user.user.id}:${this.libraryItemId}` : null
++    },
+     showReadButton() {
+       return this.ebookFile
+     },
+@@ -434,8 +459,14 @@ export default {
+     }
+   },
+   methods: {
+-    selectBookmark(bookmark) {
+-      if (!bookmark) return
++    locateStudyCard({ position, contextKey }) {
++      if (!this.showStudyCardsModal || contextKey !== this.studyCardsContext) return
++      const generation = this.studyCardsContextGeneration
++      this.showStudyCardsModal = false
++      this.selectBookmark({ time: position }, () => contextKey === this.studyCardsContext && generation === this.studyCardsContextGeneration)
++    },
++    selectBookmark(bookmark, canPlay = () => true) {
++      if (!bookmark || !canPlay()) return
+       if (this.isStreaming) {
+         this.$eventBus.$emit('playback-seek', bookmark.time)
+       } else if (this.streamLibraryItem) {
+@@ -444,7 +475,7 @@ export default {
+         const payload = {
+           message: `Start playback for "${this.title}" at ${this.$secondsToTimestamp(bookmark.time)}?`,
+           callback: (confirmed) => {
+-            if (confirmed) {
++            if (confirmed && canPlay()) {
+               this.playItem(bookmark.time)
+             }
+           },
+@@ -800,6 +831,7 @@ export default {
+     this.$root.socket.on('episode_download_queue_cleared', this.episodeDownloadQueueCleared)
+   },
+   beforeDestroy() {
++    this.studyCardsContextGeneration++
+     this.$eventBus.$off(`${this.libraryItem.id}_updated`, this.libraryItemUpdated)
+     this.$root.socket.off('item_updated', this.libraryItemUpdated)
+     this.$root.socket.off('rss_feed_open', this.rssFeedOpen)
+diff --git a/strings/en-us.json b/strings/en-us.json
+index d9d6325..fc88212 100644
+--- a/strings/en-us.json
++++ b/strings/en-us.json
+@@ -1,4 +1,22 @@
+ {
++  "StudyCardsTitle": "Self-test cards",
++  "StudyCardsPositionHint": "Cards use the last saved playback position. Pause playback there before creating a card.",
++  "StudyCardsQuestion": "Question",
++  "StudyCardsAnswer": "Answer",
++  "StudyCardsCreate": "Create card",
++  "StudyCardsLoading": "Loading cards…",
++  "StudyCardsEmpty": "No cards for this book yet.",
++  "StudyCardsRevealAnswer": "Reveal answer",
++  "StudyCardsHideAnswer": "Hide answer",
++  "StudyCardsLocate": "Play from card",
++  "StudyCardsLoadMore": "Load more cards",
++  "StudyCardsSavedPosition": "Card created at {0}.",
++  "StudyCardsInvalidInput": "Enter a question of 1–500 characters and an answer of 1–2000 characters.",
++  "StudyCardsNoAccess": "These cards are no longer accessible.",
++  "StudyCardsPositionUnavailable": "This position is unavailable. For a new card, listen and pause before the end of the book.",
++  "StudyCardsLimit": "The card limit has been reached.",
++  "StudyCardsBusy": "Self-test cards are busy. Try again shortly.",
++  "StudyCardsUnavailable": "Self-test cards are unavailable. Try again later or contact your administrator.",
+   "ButtonAdd": "Add",
+   "ButtonAddApiKey": "Add API Key",
+   "ButtonAddChapters": "Add Chapters",
+diff --git a/strings/zh-cn.json b/strings/zh-cn.json
+index 82b76ff..f54889c 100644
+--- a/strings/zh-cn.json
++++ b/strings/zh-cn.json
+@@ -1,4 +1,22 @@
+ {
++  "StudyCardsTitle": "自测卡",
++  "StudyCardsPositionHint": "自测卡使用上次保存的播放位置。请在对应位置暂停，再创建自测卡。",
++  "StudyCardsQuestion": "题目",
++  "StudyCardsAnswer": "答案",
++  "StudyCardsCreate": "创建自测卡",
++  "StudyCardsLoading": "正在加载自测卡…",
++  "StudyCardsEmpty": "这本书还没有自测卡。",
++  "StudyCardsRevealAnswer": "揭晓答案",
++  "StudyCardsHideAnswer": "隐藏答案",
++  "StudyCardsLocate": "从卡片位置播放",
++  "StudyCardsLoadMore": "加载更多",
++  "StudyCardsSavedPosition": "已创建自测卡，关联位置为 {0}。",
++  "StudyCardsInvalidInput": "题目须为 1–500 个字符，答案须为 1–2000 个字符。",
++  "StudyCardsNoAccess": "你已无法访问这些自测卡。",
++  "StudyCardsPositionUnavailable": "播放位置不可用。创建自测卡时，请在听完前暂停。",
++  "StudyCardsLimit": "自测卡数量已达上限。",
++  "StudyCardsBusy": "自测卡正忙，请稍后重试。",
++  "StudyCardsUnavailable": "自测卡暂不可用。请稍后重试或联系管理员。",
+   "ButtonAdd": "添加",
+   "ButtonAddApiKey": "添加 API 密钥",
+   "ButtonAddChapters": "添加章节",

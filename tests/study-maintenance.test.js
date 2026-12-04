@@ -1,0 +1,248 @@
+import { expect, test } from 'bun:test'
+import { Database } from 'bun:sqlite'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { deflateRawSync, gunzipSync, gzipSync } from 'node:zlib'
+import archive from '../src/study-archive.cjs'
+
+const { ArchiveDataError, COMPRESSED_LIMIT, parseManifest, readArchive, writeArchive } = archive
+const sha = (bytes) => createHash('sha256').update(bytes).digest('hex')
+const main = randomBytes(272 * 1024)
+const study = randomBytes(30 * 1024 + 17)
+const member = (bytes, schemaVersion) => ({ size: bytes.length, sha256: sha(bytes), schemaVersion })
+const manifest = {
+  formatVersion: 1,
+  pairId: '123456789abcdef0123456789abcdef0',
+  canonicalRootSha256: sha('/private/example'),
+  sourceAppVersion: '2.38.0',
+  main: member(main, '2.38.0'),
+  study: member(study, 1)
+}
+const archiveBlock = 512
+const firstBodyEnd = archiveBlock + Buffer.byteLength(JSON.stringify(manifest) + '\n')
+const mainHeaderOffset = Math.ceil(firstBodyEnd / archiveBlock) * archiveBlock
+
+async function sandbox(run) {
+  const path = mkdtempSync(join(tmpdir(), 'abs-study-archive-'))
+  const disposers = []
+  const fd = (filename, flags) => {
+    const handle = openSync(filename, flags, 0o600)
+    disposers.push(() => closeSync(handle))
+    return handle
+  }
+  try {
+    const mainPath = join(path, 'main-fixture')
+    const studyPath = join(path, 'study-fixture')
+    writeFileSync(mainPath, main, { mode: 0o600 })
+    writeFileSync(studyPath, study, { mode: 0o600 })
+    const encoded = join(path, 'paired.tar.gz')
+    await writeArchive(fd(encoded, 'wx'), manifest, {
+      'main.sqlite': { fd: fd(mainPath, 'r'), size: main.length },
+      'study.sqlite': { fd: fd(studyPath, 'r'), size: study.length }
+    })
+    const gzip = readFileSync(encoded)
+    const raw = gunzipSync(gzip)
+    const output = join(path, 'output')
+    mkdirSync(output, { mode: 0o700 })
+    const consume = async (bytes) => {
+      const file = join(path, 'input.tar.gz')
+      writeFileSync(file, bytes, { mode: 0o600 })
+      return readArchive(fd(file, 'r'), bytes.length, (name) => {
+        const target = openSync(join(output, name), 'wx', 0o600)
+        return { fd: target, close: () => closeSync(target) }
+      })
+    }
+    await run({ gzip, raw, consume, output })
+  } finally {
+    for (const close of disposers.reverse()) close()
+    rmSync(path, { recursive: true, force: true })
+  }
+}
+
+function changeHeader(buffer, offset, edit) {
+  const header = buffer.subarray(offset, offset + archiveBlock)
+  edit(header)
+  header.fill(32, 148, 156)
+  const checksum = header.reduce((sum, value) => sum + value, 0)
+  header.write(checksum.toString(8).padStart(6, '0') + '\0 ', 148, 8, 'ascii')
+}
+
+test('strict streaming archive round trips two binary members and validates its CRC over multiple chunks', async () => {
+  await sandbox(async ({ gzip, consume, output }) => {
+    const actual = await consume(gzip)
+    expect(actual).toEqual(manifest)
+    expect(sha(readFileSync(join(output, 'main.sqlite')))).toBe(sha(main))
+    expect(sha(readFileSync(join(output, 'study.sqlite')))).toBe(sha(study))
+  })
+})
+
+test('manifest rejects duplicates including decoded keys, extra fields and unknown format versions', () => {
+  const good = JSON.stringify(manifest)
+  expect(parseManifest(Buffer.from(good))).toEqual(manifest)
+  for (const bad of [
+    good.replace('"formatVersion":1', '"formatVersion":1,"formatVersion":1'),
+    good.replace('"formatVersion":1', '"formatVersion":1,"\\u0066ormatVersion":1'),
+    good.replace('"formatVersion":1', '"formatVersion":2'),
+    good.replace('"main":{', '"main":{"extra":5,'),
+    good.replace('"study":{', '"study":{"size":1,'),
+    good + '{}'
+  ]) {
+    expect(() => parseManifest(Buffer.from(bad))).toThrow(ArchiveDataError)
+  }
+})
+
+test('rejects leftover compressed data even when the first tar payload and its trailer agree', async () => {
+  await sandbox(async ({ gzip, consume }) => {
+    const injected = Buffer.concat([gzip.subarray(0, -8), deflateRawSync(Buffer.from('tail')), gzip.subarray(-8)])
+    await expect(consume(injected)).rejects.toBeInstanceOf(ArchiveDataError)
+  })
+})
+
+test('rejects concatenated gzip members', async () => {
+  await sandbox(async ({ gzip, consume }) => {
+    await expect(consume(Buffer.concat([gzip, gzipSync(Buffer.alloc(0))]))).rejects.toBeInstanceOf(ArchiveDataError)
+  })
+})
+
+for (const [name, mutation] of [
+  ['nonzero gzip flags', (gzip) => { gzip[3] = 8 }],
+  ['CRC mismatch', (gzip) => { gzip[gzip.length - 8] ^= 1 }],
+  ['ISIZE mismatch', (gzip) => { gzip[gzip.length - 4] ^= 1 }]
+]) {
+  test('rejects ' + name, async () => {
+    await sandbox(async ({ gzip, consume }) => {
+      mutation(gzip)
+      await expect(consume(gzip)).rejects.toBeInstanceOf(ArchiveDataError)
+    })
+  })
+}
+
+for (const [name, mutate] of [
+  ['incorrect tar checksum', (raw) => { raw[130] ^= 1 }],
+  ['a ustar prefix', (raw) => changeHeader(raw, mainHeaderOffset, (header) => { header[345] = 97 })],
+  ['a tar symlink', (raw) => changeHeader(raw, mainHeaderOffset, (header) => { header[156] = 50 })],
+  ['a tar hardlink', (raw) => changeHeader(raw, mainHeaderOffset, (header) => { header[156] = 49 })],
+  ['a PAX header', (raw) => changeHeader(raw, mainHeaderOffset, (header) => { header[156] = 120 })],
+  ['duplicate members', (raw) => changeHeader(raw, mainHeaderOffset, (header) => {
+    header.fill(0, 0, 100)
+    header.write('manifest.json')
+  })],
+  ['out of policy sizes before writing a member', (raw) => changeHeader(raw, 0, (header) => {
+    header.write('77777777777\0', 124, 12, 'ascii')
+  })],
+  ['nonzero padding', (raw) => { raw[firstBodyEnd] = 1 }],
+  ['data after the tar end', (raw) => Buffer.concat([raw, Buffer.from('unexpected')])],
+  ['a truncated tar stream', (raw) => raw.subarray(0, -3)],
+  ['a SQLite digest mismatch', (raw) => { raw[mainHeaderOffset + archiveBlock] ^= 1 }]
+]) {
+  test('rejects ' + name, async () => {
+    await sandbox(async ({ raw, consume }) => {
+      await expect(consume(gzipSync(mutate(raw) ?? raw))).rejects.toBeInstanceOf(ArchiveDataError)
+    })
+  })
+}
+
+test('compressed quota is enforced before touching the archive or outputs', async () => {
+  await expect(readArchive(-1, COMPRESSED_LIMIT + 1, () => {
+    throw new Error('opened output')
+  })).rejects.toBeInstanceOf(ArchiveDataError)
+})
+
+test.skipIf(process.platform !== 'linux' || process.getuid?.() === 0)('ordinary Linux UID restores a paired WAL archive, preserving historical cards and excluding old locks', async () => {
+  const { openDataRoot, readGeneration } = require('../src/study-platform.cjs')
+  const { openStudyStore } = require('../src/study-store.cjs')
+  const { runStudyMaintenance } = require('../src/study-maintenance.cjs')
+  const sandbox = mkdtempSync(join(tmpdir(), 'abs-study-maintenance-'))
+  const root = join(sandbox, 'audiobookshelf')
+  const restored = join(sandbox, '.study-restore-one')
+  let originalWal
+  try {
+    mkdirSync(root, { mode: 0o700 })
+    for (const name of ['config', 'metadata', 'library', 'backups', 'tmp']) mkdirSync(join(root, name), { mode: 0o700 })
+    const originalMain = join(root, 'config', 'absdatabase.sqlite')
+    const seed = openSync(originalMain, 'wx', 0o600)
+    closeSync(seed)
+    const appDb = new Database(originalMain)
+    const live = { userId: randomUUID(), userCreatedAt: 100, itemId: randomUUID(), itemCreatedAt: 101 }
+    appDb.exec('CREATE TABLE users(id TEXT PRIMARY KEY); CREATE TABLE libraryItems(id TEXT PRIMARY KEY); CREATE TABLE migrationsMeta(key TEXT PRIMARY KEY);')
+    appDb.run('INSERT INTO users VALUES (?)', live.userId)
+    appDb.run('INSERT INTO libraryItems VALUES (?)', live.itemId)
+    appDb.close()
+    const originalMainDigest = sha(readFileSync(originalMain))
+
+    const handle = openDataRoot(root)
+    const cards = openStudyStore(handle)
+    let saved
+    try {
+      saved = cards.create(live, { question: 'Live question', answer: 'Live answer', position: 7.25 })
+    } finally {
+      cards.close()
+      handle.close()
+    }
+    const studyPath = join(root, 'config', 'study.sqlite')
+    const historical = { id: randomUUID(), userId: randomUUID(), itemId: randomUUID() }
+    originalWal = new Database(studyPath)
+    originalWal.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;')
+    originalWal.run(`INSERT INTO study_cards (id,user_id,user_created_at_ms,item_id,item_created_at_ms,position,question,answer,created_at_ms)
+      VALUES (?,?,?,?,?,?,?,?,?)`, historical.id, historical.userId, 44, historical.itemId, 45, 12.5, 'Historical', 'Historical answer', 200)
+    for (const suffix of ['-wal', '-shm']) {
+      const path = studyPath + suffix
+      if (existsSync(path)) chmodSync(path, 0o600)
+    }
+    expect(statSync(studyPath + '-wal').size).toBeGreaterThan(32)
+    const beforeExport = sha(readFileSync(studyPath))
+    const generation = readGeneration(originalMain)
+    const integrations = {
+      sourceAppVersion: '2.38.0',
+      inspectMain(path) {
+        const db = new Database(path, { readonly: true })
+        try {
+          expect(db.query('PRAGMA quick_check').get().quick_check).toBe('ok')
+          return { databaseVersion: '2.38.0' }
+        } finally {
+          db.close()
+        }
+      }
+    }
+    const args = ['--root', root, '--archive', 'paired.tar.gz']
+    expect(await runStudyMaintenance(['export', ...args], integrations)).toBe(0)
+    expect(sha(readFileSync(studyPath))).toBe(beforeExport)
+    originalWal.close()
+    originalWal = null
+    expect(statSync(join(root, 'backups', 'study', 'paired.tar.gz')).mode & 0o777).toBe(0o600)
+    expect(await runStudyMaintenance(['export', ...args], integrations)).toBe(65)
+    mkdirSync(join(root, 'config', '.study-init'), { mode: 0o700 })
+    writeFileSync(join(root, 'config', '.study-init.lock'), 'unused', { mode: 0o600 })
+    writeFileSync(join(root, 'library', 'media-placeholder.mp3'), 'local media', { mode: 0o600 })
+    writeFileSync(join(root, 'tmp', 'old-runtime-file'), 'transient', { mode: 0o600 })
+    expect(await runStudyMaintenance(['restore', ...args, '--destination', '.study-restore-one'], integrations)).toBe(0)
+    expect(await runStudyMaintenance(['restore', ...args, '--destination', '.study-restore-one'], integrations)).toBe(65)
+    expect(readFileSync(join(restored, 'library', 'media-placeholder.mp3'), 'utf8')).toBe('local media')
+    for (const path of ['config/.study-init', 'config/.study-init.lock', 'config/.study-maintenance.lock', 'tmp/old-runtime-file', 'backups/study']) {
+      expect(existsSync(join(restored, path))).toBe(false)
+    }
+    expect(sha(readFileSync(originalMain))).toBe(originalMainDigest)
+    expect(readGeneration(originalMain)).toBe(generation)
+    expect(readGeneration(join(restored, 'config', 'absdatabase.sqlite'))).toBe(generation)
+    const recovered = new Database(join(restored, 'config', 'study.sqlite'), { readonly: true })
+    try {
+      expect(recovered.query('SELECT question FROM study_cards WHERE id=?').get(saved.id).question).toBe('Live question')
+      expect(recovered.query('SELECT answer FROM study_cards WHERE id=?').get(historical.id).answer).toBe('Historical answer')
+    } finally {
+      recovered.close()
+    }
+    const newHandle = openDataRoot(restored)
+    const newCards = openStudyStore(newHandle)
+    try {
+      expect(newCards.list(live, 20, null).cards.map((card) => card.id)).toEqual([saved.id])
+    } finally {
+      newCards.close()
+      newHandle.close()
+    }
+  } finally {
+    originalWal?.close()
+    rmSync(sandbox, { recursive: true, force: true })
+  }
+})

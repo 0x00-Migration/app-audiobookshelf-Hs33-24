@@ -4,8 +4,32 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { initializeAppData } from './app-data.js'
 import startAudiobookshelf from '../.dopame-build/server/abs-entry.cjs'
+import studyPlatform from './study-platform.cjs'
+import studyDatabase from './study-store.cjs'
+import studyMaintenance from './study-maintenance.cjs'
 
 const webRoot = fileURLToPath(new URL('../web/', import.meta.url))
+let studyHost
+
+function startStudyCards(root) {
+  if (process.platform !== 'linux') return null
+
+  try {
+    const directory = studyPlatform.openDataRoot(root)
+    try {
+      // Retain the lock even if the card database fails validation later.
+      studyHost = { directory, lock: studyPlatform.acquireLock(directory) }
+    } catch (error) {
+      directory.close()
+      throw error
+    }
+    return studyDatabase.openStudyStore(studyHost.directory)
+  } catch (error) {
+    if (error.code === 'STUDY_BUSY') throw error
+    process.stderr.write('Study cards are unavailable for this data root.\n')
+    return null
+  }
+}
 
 async function verifyMediaExecutable(path) {
   const info = await lstat(path)
@@ -28,6 +52,7 @@ async function start() {
   }
   process.umask(0o077)
   const directories = await initializeAppData(process.env.ACDE_APP_DATA)
+  const studyStore = startStudyCards(process.env.ACDE_APP_DATA)
   if (!(await lstat(join(webRoot, 'index.html'))).isFile()) {
     throw new Error('The packaged Audiobookshelf client is missing.')
   }
@@ -35,10 +60,34 @@ async function start() {
   const ffmpeg = join(webRoot, 'media-tools', 'ffmpeg')
   const ffprobe = join(webRoot, 'media-tools', 'ffprobe')
   await Promise.all([verifyMediaExecutable(ffmpeg), verifyMediaExecutable(ffprobe)])
-  await startAudiobookshelf({ directories, webRoot, ffmpeg, ffprobe })
+  await startAudiobookshelf({ directories, webRoot, ffmpeg, ffprobe, studyStore })
 }
 
-start().catch(() => {
+async function run() {
+  if (process.argv[2] === 'study-maintenance') {
+    if (globalThis[Symbol.for('acde.listen')] || !process.versions.bun) {
+      process.stderr.write('Study maintenance requires an offline Bun invocation.\n')
+      process.exitCode = 64
+      return
+    }
+    process.umask(0o077)
+    const { default: MigrationManager } = await import('../.dopame-build/server/server/managers/MigrationManager.js')
+    const { default: { version: sourceAppVersion } } = await import('../.dopame-build/server/package.json')
+    process.exitCode = await studyMaintenance.runStudyMaintenance(process.argv.slice(3), {
+      sourceAppVersion,
+      inspectMain: (path) => MigrationManager.inspect(path, sourceAppVersion, { checkIntegrity: true })
+    })
+    return
+  }
+
+  await start()
+}
+
+run().catch((error) => {
+  if (error.code === 'STUDY_BUSY') {
+    process.stderr.write('STUDY_MAINTENANCE_BUSY\n')
+    process.exit(75)
+  }
   process.stderr.write('Audiobookshelf could not start. Verify the packaged client, media tools, and private app data.\n')
   process.exit(1)
 })
