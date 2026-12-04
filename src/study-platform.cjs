@@ -184,7 +184,7 @@ function openDataRoot(input) {
     backupsDir = openPrivateDirectory(join(rootDir.path, 'backups'))
     const handle = {
       root: rootDir.path, config: configDir.path, backups: backupsDir.path,
-      configDir, backupsDir,
+      rootDir, configDir, backupsDir,
       assertCurrent() {
         return wrapFileSystem(() => {
           rootDir.assertCurrent()

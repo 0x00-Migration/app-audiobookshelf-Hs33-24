@@ -71,6 +71,7 @@ describe.if(process.platform === 'linux')('Linux study storage', () => {
     const handle = platform.openDataRoot(app)
     const db = store.openStudyStore(handle)
     try {
+      expect(handle.rootDir.assertCurrent().ino).toBe(statSync(app, { bigint: true }).ino)
       fn({ parent, app, config, main, dbPath, handle, db })
     } finally {
       db.close()
