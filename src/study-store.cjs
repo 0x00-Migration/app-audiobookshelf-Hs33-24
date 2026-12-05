@@ -121,7 +121,8 @@ function passMeta(db, expectedGeneration) {
 
 function decodeSchedule(json) {
   if (typeof json !== 'string' || Buffer.byteLength(json) > SCHEDULE_BYTES) throw unavailable()
-  const value = JSON.parse(json)
+  let value
+  try { value = JSON.parse(json) } catch { throw unavailable() }
   if (!validSchedule(value)) throw unavailable()
   return value
 }

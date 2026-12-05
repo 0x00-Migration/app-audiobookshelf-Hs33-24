@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import registerStudyCardRoutes from '../src/study-card-routes.cjs'
+import registerStudyScheduleRoutes from '../src/study-schedule-routes.cjs'
 
 const bookPath = '/items/:id/study-cards'
 const cardPath = bookPath + '/:cardId'
@@ -279,6 +280,120 @@ test('Express card request pipeline blocks malformed, oversized, non-JSON and co
     expect(ok.headers['cache-control']).toBe('no-store')
     expect(authCalls).toBe(1)
     expect(f.writes).toEqual([{ question: 'Q', answer: 'A', position: 17.5 }])
+  } finally {
+    if (server.listening) await new Promise((resolve) => server.close(resolve))
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('Express schedule requests enforce JSON, current authorization, account isolation, media access and quota errors', async () => {
+  const f = fixture()
+  const app = express()
+  const authenticatedApi = express()
+  const path = '/api/items/book-1/study-schedule'
+  const plans = new Map()
+  const member = { ...f.user, id: 'member-2', type: 'user' }
+  let quota = false
+  let authCalls = 0
+  const originalFind = f.database.userModel.findByPk
+  f.database.userModel.findByPk = (id, options) => id === member.id ? Promise.resolve(member) : originalFind(id, options)
+  const originalProgress = f.database.mediaProgressModel.findOne
+  f.database.mediaProgressModel.findOne = (options) => {
+    if (options.where.userId !== member.id) return originalProgress(options)
+    expect(options.where).toEqual({ userId: member.id, mediaItemType: 'book', mediaItemId: f.media.id })
+    return Promise.resolve(f.progress)
+  }
+  f.store.getSchedule = (scope) => plans.get(JSON.stringify(scope)) ?? null
+  f.store.replaceSchedule = (scope, plan) => {
+    if (quota) throw Object.assign(new Error('private-fixture-path'), { code: 'SCHEDULE_LIMIT' })
+    plans.set(JSON.stringify(scope), plan)
+    return plan
+  }
+  app.use('/api/items/:id/study-schedule', registerStudyCardRoutes.prepareRequest)
+  app.use(express.urlencoded({ extended: true, limit: '5mb' }))
+  app.use(express.json({ limit: '10mb' }))
+  app.use('/api', (req, res, next) => {
+    authCalls++
+    const id = req.get('x-study-fixture-user')
+    if (id) req.user = { id }
+    next()
+  }, authenticatedApi)
+  registerStudyScheduleRoutes(authenticatedApi, f.database)
+
+  const directory = mkdtempSync(join(tmpdir(), 'abs-schedule-http-'))
+  const socketPath = join(directory, 'http')
+  const server = createServer(app)
+  const send = ({ method = 'GET', user = f.user.id, body, type = 'application/json', encoding, query = '' } = {}) =>
+    new Promise((resolve, reject) => {
+      const headers = {}
+      if (user) headers['x-study-fixture-user'] = user
+      if (body !== undefined) {
+        headers['Content-Type'] = type
+        headers['Content-Length'] = Buffer.byteLength(body)
+      }
+      if (encoding) headers['Content-Encoding'] = encoding
+      const req = request({ socketPath, method, path: path + query, headers }, (res) => {
+        const chunks = []
+        res.on('data', (chunk) => chunks.push(chunk))
+        res.once('error', reject)
+        res.once('end', () => {
+          try {
+            expect(res.headers['cache-control']).toBe('no-store')
+            expect(res.headers['content-type']).toMatch(/^application\/json\b/)
+            resolve({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) })
+          } catch (error) { reject(error) }
+        })
+      })
+      req.setTimeout(3000, () => req.destroy(new Error('Study schedule request timed out')))
+      req.once('error', reject)
+      req.end(body)
+    })
+  const error = (status, code) => ({ status, body: { error: { code } } })
+
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(socketPath, resolve)
+    })
+    const day = new Date(Date.now() + 86400000).toISOString().slice(0, 10)
+    const body = JSON.stringify({ startDate: day, endDate: day, timeZone: 'UTC', minutesPerDay: 1 })
+    for (const invalid of [
+      { body: '{"startDate":"private-fixture-text",', type: 'application/json' },
+      { body: JSON.stringify({ extra: 'private-fixture-text'.repeat(2000) }), type: 'application/json' },
+      { body, type: 'text/plain' },
+      { body: gzipSync(body), encoding: 'gzip' }
+    ]) {
+      expect(await send({ method: 'POST', ...invalid })).toEqual(error(400, 'INVALID_INPUT'))
+      expect(authCalls).toBe(0)
+      expect(f.fetched).toEqual([])
+    }
+    expect(await send({ user: null })).toEqual(error(401, 'UNAUTHENTICATED'))
+    expect(await send({ method: 'POST', user: null, body })).toEqual(error(401, 'UNAUTHENTICATED'))
+    expect(await send({ query: '?unexpected=1' })).toEqual(error(400, 'INVALID_INPUT'))
+    expect(await send({ method: 'POST', query: '?unexpected=1', body })).toEqual(error(400, 'INVALID_INPUT'))
+
+    const first = await send({ method: 'POST', body })
+    expect(first).toMatchObject({ status: 200, body: { schedule: { progressMs: 17500 } } })
+    expect(await send()).toEqual(first)
+    expect(await send({ user: member.id })).toEqual({ status: 200, body: { schedule: null } })
+    f.progress.currentTime = 10
+    const other = await send({ method: 'POST', user: member.id, body })
+    expect(other).toMatchObject({ status: 200, body: { schedule: { progressMs: 10000 } } })
+    expect(await send()).toEqual(first)
+    expect(await send({ user: member.id })).toEqual(other)
+    member.type = 'unexpected-role'
+    expect(await send({ user: member.id })).toEqual(error(403, 'FORBIDDEN'))
+    member.type = 'user'
+    member.canAccess = false
+    expect(await send({ user: member.id })).toEqual(error(404, 'NOT_FOUND'))
+    expect(await send({ method: 'POST', user: member.id, body })).toEqual(error(404, 'NOT_FOUND'))
+    f.media.hasAudioTracks = false
+    expect(await send()).toEqual(error(409, 'POSITION_UNAVAILABLE'))
+    expect(await send({ method: 'POST', body })).toEqual(error(409, 'POSITION_UNAVAILABLE'))
+    f.media.hasAudioTracks = true
+    quota = true
+    expect(await send({ method: 'POST', body })).toEqual(error(409, 'SCHEDULE_LIMIT'))
+    expect(await send()).toEqual(first)
   } finally {
     if (server.listening) await new Promise((resolve) => server.close(resolve))
     rmSync(directory, { recursive: true, force: true })

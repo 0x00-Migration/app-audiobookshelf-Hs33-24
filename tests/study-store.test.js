@@ -134,9 +134,41 @@ describe.if(process.platform === 'linux')('Linux study storage', () => {
       } finally { reopened.close(); again.close() }
 
       const tampered = new Database(dbPath)
-      tampered.run("UPDATE study_schedules SET plan='{}'")
-      tampered.close()
-      expect(() => version()).toThrow('STUDY_UNAVAILABLE')
+      try { tampered.run('UPDATE study_schedules SET plan=?', '{{') } finally { tampered.close() }
+      const brokenHandle = platform.openDataRoot(app)
+      const broken = store.openStudyStore(brokenHandle)
+      try {
+        expect(() => broken.getSchedule(scope)).toThrow('STUDY_UNAVAILABLE')
+        expect(broken.find(scope, card.id)).toEqual(card)
+        expect(() => version()).toThrow('STUDY_UNAVAILABLE')
+      } finally {
+        broken.close()
+        brokenHandle.close()
+      }
+    })
+  })
+
+  test('a full real schedule quota permits replacement and rejects a new scope without altering saved plans', () => {
+    fixture(({ db, dbPath }) => {
+      const input = { startDate: '2028-02-28', endDate: '2028-03-01', minutesPerDay: 1, timeZone: 'UTC' }
+      const now = Date.UTC(2028, 1, 28)
+      const { schedule } = planner.planSchedule(input, { duration: 155 }, now)
+      db.replaceSchedule(scope, schedule)
+      const seed = new Database(dbPath)
+      try {
+        seed.run(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1999)
+          INSERT INTO study_schedules
+          SELECT user_id, user_created_at_ms, 'fixture-schedule-' || i, item_created_at_ms, plan
+          FROM study_schedules CROSS JOIN n WHERE item_id = ?`, scope.itemId)
+        expect(seed.query('SELECT count(*) AS size FROM study_schedules').get().size).toBe(2000)
+      } finally { seed.close() }
+      const replacement = planner.planSchedule(input, { duration: 155, progress: { currentTime: 50 } }, now).schedule
+      expect(db.replaceSchedule(scope, replacement)).toEqual(replacement)
+      const newScope = { ...scope, itemId: randomUUID() }
+      expect(() => db.replaceSchedule(newScope, schedule)).toThrow('SCHEDULE_LIMIT')
+      expect(db.getSchedule(scope)).toEqual(replacement)
+      expect(db.getSchedule(newScope)).toBeNull()
+      expect(store.checkStudyDatabase(dbPath).version).toBe(2)
     })
   })
 

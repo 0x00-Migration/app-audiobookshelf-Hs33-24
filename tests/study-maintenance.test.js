@@ -386,6 +386,67 @@ ordinaryLinuxTest('v2 paired export restores the saved schedule and original v1 
   }
 })
 
+ordinaryLinuxTest('paired restore rejects a malformed schedule, excess per-user schedules and a mismatched study version', async () => {
+  const { openDataRoot } = require('../src/study-platform.cjs')
+  const { openStudyStore } = require('../src/study-store.cjs')
+  const { planSchedule } = require('../src/study-schedule.cjs')
+  const parent = mkdtempSync(join(tmpdir(), 'abs-study-reject-schedules-'))
+  try {
+    const fixture = prepareMaintenanceRoot(parent, 'audiobookshelf')
+    const { schedule } = planSchedule(
+      { startDate: '2028-02-28', endDate: '2028-03-01', minutesPerDay: 1, timeZone: 'UTC' },
+      { duration: 130 }, Date.UTC(2028, 1, 28)
+    )
+    const handle = openDataRoot(fixture.root)
+    const store = openStudyStore(handle)
+    try {
+      store.replaceSchedule(fixture.scope, schedule)
+    } finally {
+      store.close()
+      handle.close()
+    }
+    const before = rootFacts(fixture)
+    const tool = maintenanceProbe()
+    expect(await tool.run('export', fixture, 'valid.tar.gz')).toBe(0)
+
+    for (const name of ['malformed-plan', 'quota-overflow', 'version-mismatch']) {
+      const study = join(parent, name + '.sqlite')
+      writeFileSync(study, readFileSync(fixture.cards), { flag: 'wx', mode: 0o600 })
+      const db = new Database(study)
+      try {
+        if (name === 'malformed-plan') db.run('UPDATE study_schedules SET plan=?', '{{')
+        if (name === 'quota-overflow') {
+          db.run(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2000)
+            INSERT INTO study_schedules
+            SELECT user_id, user_created_at_ms, 'extra-schedule-' || i, item_created_at_ms, plan
+            FROM study_schedules CROSS JOIN n WHERE item_id = ?`, fixture.scope.itemId)
+          expect(db.query('SELECT count(*) AS size FROM study_schedules').get().size).toBe(2001)
+        }
+        expect(db.query('PRAGMA user_version').get().user_version).toBe(2)
+      } finally { db.close() }
+
+      const archiveName = name + '.tar.gz'
+      const archivePath = join(fixture.archiveDir, archiveName)
+      const shape = {
+        formatVersion: 1, pairId: before.generation, canonicalRootSha256: sha(fixture.root), sourceAppVersion: '2.38.0',
+        main: member(readFileSync(fixture.primary), '2.38.0'),
+        study: member(readFileSync(study), name === 'version-mismatch' ? 1 : 2)
+      }
+      await writeArchiveFixture(archivePath, shape, fixture.primary, study)
+      const archiveDigest = sha(readFileSync(archivePath))
+      const parentEntries = readdirSync(parent).sort()
+      const destination = '.study-restore-reject-' + name
+      expect(await tool.run('restore', fixture, archiveName, destination)).toBe(65)
+      expect(existsSync(join(parent, destination))).toBe(false)
+      expect(readdirSync(parent).sort()).toEqual(parentEntries)
+      expect(rootFacts(fixture)).toEqual(before)
+      expect(sha(readFileSync(archivePath))).toBe(archiveDigest)
+    }
+  } finally {
+    rmSync(parent, { recursive: true, force: true })
+  }
+})
+
 ordinaryLinuxTest('offline restore rejects paired archives with an additional primary SQLite trigger or view', async () => {
   const parent = mkdtempSync(join(tmpdir(), 'abs-study-reject-schema-'))
   try {
