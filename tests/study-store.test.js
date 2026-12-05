@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import store from '../src/study-store.cjs'
 import platform from '../src/study-platform.cjs'
+import planner from '../src/study-schedule.cjs'
 
 const generation = '0123456789abcdef0123456789abcdef'
 const scope = { userId: randomUUID(), userCreatedAt: 1, itemId: randomUUID(), itemCreatedAt: 2 }
@@ -101,6 +102,41 @@ describe.if(process.platform === 'linux')('Linux study storage', () => {
       const again = platform.openDataRoot(app)
       const restarted = store.openStudyStore(again)
       try { expect(restarted.find(scope, value.id)).toEqual(value) } finally { restarted.close(); again.close() }
+    })
+  })
+
+  test('migrates a populated v1 card store only on first schedule write and atomically replaces the scoped plan', () => {
+    fixture(({ db, main, dbPath, app }) => {
+      const card = db.create(scope, { question: 'Existing v1 question', answer: 'Existing v1 answer', position: 10 })
+      const version = () => store.checkStudyDatabase(dbPath, { expectedGeneration: platform.readGeneration(main) }).version
+      expect(version()).toBe(1)
+      expect(db.getSchedule(scope)).toBeNull()
+      expect(version()).toBe(1)
+      const input = { startDate: '2028-02-28', endDate: '2028-03-01', minutesPerDay: 1, timeZone: 'UTC' }
+      const now = Date.UTC(2028, 1, 28)
+      const { schedule } = planner.planSchedule(input, { duration: 155, progress: { currentTime: 10 } }, now)
+      expect(db.replaceSchedule(scope, schedule)).toEqual(schedule)
+      expect(version()).toBe(2)
+      expect(db.find(scope, card.id)).toEqual(card)
+      const replacement = planner.planSchedule(input, { duration: 155, progress: { currentTime: 50 } }, now + 1000).schedule
+      expect(db.replaceSchedule(scope, replacement)).toEqual(replacement)
+      expect(() => db.replaceSchedule(scope, { ...replacement, shortfallMs: -1 })).toThrow('INVALID_PARAMETERS')
+      expect(db.getSchedule(scope)).toEqual(replacement)
+      expect(db.getSchedule({ ...scope, userId: randomUUID() })).toBeNull()
+      expect(db.getSchedule({ ...scope, itemCreatedAt: 10 })).toBeNull()
+      db.close()
+
+      const again = platform.openDataRoot(app)
+      const reopened = store.openStudyStore(again)
+      try {
+        expect(reopened.getSchedule(scope)).toEqual(replacement)
+        expect(reopened.find(scope, card.id)).toEqual(card)
+      } finally { reopened.close(); again.close() }
+
+      const tampered = new Database(dbPath)
+      tampered.run("UPDATE study_schedules SET plan='{}'")
+      tampered.close()
+      expect(() => version()).toThrow('STUDY_UNAVAILABLE')
     })
   })
 

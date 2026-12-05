@@ -6,11 +6,14 @@ const {
   StudyError, INIT_LOCK, acquireLock, openCheckedFile, openGenerationFile, openPrivateDirectory,
   publishNoReplace, syncDirectory
 } = require('./study-platform.cjs')
+const { validSchedule } = require('./study-schedule.cjs')
 
 const DATABASE = 'study.sqlite'
 const MAIN = 'absdatabase.sqlite'
 const STAGING = '.study-init'
-const VERSION = 1
+const BASE_VERSION = 1
+const SCHEDULE_VERSION = 2
+const SCHEDULE_BYTES = 65536
 const PAGE_SIZE = 4096
 const PAGE_LIMIT = 65536
 const DB_LIMIT = PAGE_SIZE * PAGE_LIMIT
@@ -44,6 +47,16 @@ const SCHEMA_ENTRIES = [
   ['study_cards_scope', 'index', 'study_cards', index],
   ['study_meta', 'table', 'study_meta', meta]
 ]
+
+const schedule = `CREATE TABLE study_schedules (
+  user_id TEXT NOT NULL CHECK(length(user_id) BETWEEN 1 AND 128),
+  user_created_at_ms INTEGER NOT NULL CHECK(user_created_at_ms BETWEEN 0 AND 9007199254740991),
+  item_id TEXT NOT NULL CHECK(length(item_id) BETWEEN 1 AND 128),
+  item_created_at_ms INTEGER NOT NULL CHECK(item_created_at_ms BETWEEN 0 AND 9007199254740991),
+  plan TEXT NOT NULL CHECK(length(CAST(plan AS BLOB)) BETWEEN 2 AND ${SCHEDULE_BYTES} AND instr(plan,char(0)) = 0),
+  PRIMARY KEY (user_id, user_created_at_ms, item_id, item_created_at_ms)
+) WITHOUT ROWID, STRICT`
+const SCHEDULE_ENTRIES = [...SCHEMA_ENTRIES, ['study_schedules', 'table', 'study_schedules', schedule]]
 
 function unavailable() {
   return new StudyError('STUDY_UNAVAILABLE')
@@ -86,13 +99,15 @@ function isPosition(value) {
 }
 
 function passMeta(db, expectedGeneration) {
-  if (db.query('PRAGMA user_version').get().user_version !== VERSION ||
+  const { user_version: version } = db.query('PRAGMA user_version').get()
+  if (![BASE_VERSION, SCHEDULE_VERSION].includes(version) ||
       db.query('PRAGMA page_size').get().page_size !== PAGE_SIZE ||
       db.query('PRAGMA page_count').get().page_count > PAGE_LIMIT) throw unavailable()
 
-  const rows = db.query('SELECT name,type,tbl_name,sql FROM sqlite_schema ORDER BY name COLLATE BINARY LIMIT 4').all()
-  if (rows.length !== SCHEMA_ENTRIES.length ||
-      rows.some((row, n) => [row.name, row.type, row.tbl_name, row.sql].some((value, col) => value !== SCHEMA_ENTRIES[n][col]))) {
+  const schema = version === BASE_VERSION ? SCHEMA_ENTRIES : SCHEDULE_ENTRIES
+  const rows = db.query('SELECT name,type,tbl_name,sql FROM sqlite_schema ORDER BY name COLLATE BINARY LIMIT 5').all()
+  if (rows.length !== schema.length ||
+      rows.some((row, n) => [row.name, row.type, row.tbl_name, row.sql].some((value, col) => value !== schema[n][col]))) {
     throw unavailable()
   }
   const metadata = db.query('SELECT singleton,generation,paired_at_ms FROM study_meta LIMIT 2').all()
@@ -101,10 +116,27 @@ function passMeta(db, expectedGeneration) {
   if (singleton !== 1 || !(generation instanceof Uint8Array) || generation.byteLength !== 16 || !epoch(pairedAt)) throw unavailable()
   const hex = Buffer.from(generation).toString('hex')
   if (expectedGeneration !== undefined && expectedGeneration !== hex) throw unavailable()
-  return { generation: hex, version: VERSION }
+  return { generation: hex, version }
 }
 
-function checkRestoredRows(db) {
+function decodeSchedule(json) {
+  if (typeof json !== 'string' || Buffer.byteLength(json) > SCHEDULE_BYTES) throw unavailable()
+  const value = JSON.parse(json)
+  if (!validSchedule(value)) throw unavailable()
+  return value
+}
+
+function checkScheduleRows(db) {
+  const total = db.query('SELECT count(*) AS size FROM study_schedules').get().size
+  if (total > TOTAL || db.query('SELECT 1 FROM study_schedules GROUP BY user_id HAVING count(*) > ? LIMIT 1').get(PER_USER) ||
+      db.query('SELECT 1 FROM study_schedules WHERE length(CAST(plan AS BLOB)) > ? LIMIT 1').get(SCHEDULE_BYTES)) throw unavailable()
+  for (const row of db.query('SELECT user_id,user_created_at_ms,item_id,item_created_at_ms,plan FROM study_schedules').iterate()) {
+    if (!ID.test(row.user_id) || !ID.test(row.item_id) || !epoch(row.user_created_at_ms) || !epoch(row.item_created_at_ms)) throw unavailable()
+    decodeSchedule(row.plan)
+  }
+}
+
+function checkRestoredRows(db, version) {
   const integrity = db.query('PRAGMA integrity_check(1)').get()
   if (integrity?.integrity_check !== 'ok') throw unavailable()
   const total = db.query('SELECT count(*) AS size FROM study_cards').get().size
@@ -124,13 +156,14 @@ function checkRestoredRows(db) {
           text(row.answer, 2000, 8000) !== row.answer) throw unavailable()
     } catch { throw unavailable() }
   }
+  if (version === SCHEDULE_VERSION) checkScheduleRows(db)
 }
 
 function initializeStudySchema(db, generation) {
   if (typeof generation !== 'string' || !HEX.test(generation)) throw invalid()
   db.exec(`PRAGMA page_size=${PAGE_SIZE}; PRAGMA trusted_schema=OFF;`)
   db.transaction(() => {
-    db.exec(`${meta};${cards};${index}; PRAGMA user_version=${VERSION};`)
+    db.exec(`${meta};${cards};${index}; PRAGMA user_version=${BASE_VERSION};`)
     db.run('INSERT INTO study_meta VALUES (1,?,?)', Buffer.from(generation, 'hex'), Date.now())
   }).immediate()
 }
@@ -138,7 +171,7 @@ function initializeStudySchema(db, generation) {
 function inspectStudyDatabase(db, { expectedGeneration, checkRows = false } = {}) {
   return wrapStore(() => {
     const facts = passMeta(db, expectedGeneration)
-    if (checkRows) checkRestoredRows(db)
+    if (checkRows) checkRestoredRows(db, facts.version)
     return facts
   })
 }
@@ -270,14 +303,14 @@ function openStudyStore(handle) {
       const expectedGeneration = pairState(handle, mainFile)
       if (expectedGeneration === null) return run(null)
       return withStudyFile(studyPath, write, (db, current) => {
-        passMeta(db, expectedGeneration)
+        const { version } = passMeta(db, expectedGeneration)
         if (write) {
           db.exec(`PRAGMA max_page_count=${PAGE_LIMIT};`)
           if (db.query('PRAGMA journal_mode=WAL').get().journal_mode !== 'wal') throw unavailable()
         }
         current()
         if (mainFile.read() !== expectedGeneration) throw unavailable()
-        const result = run(db)
+        const result = run(db, version, expectedGeneration)
         current()
         mainFile.assertCurrent()
         return result
@@ -307,6 +340,38 @@ function openStudyStore(handle) {
       if (typeof cardId !== 'string' || !CARD_ID.test(cardId)) throw invalid()
       const query = `SELECT id,question,answer,position,created_at_ms AS createdAt FROM study_cards WHERE ${SCOPE} AND id=?`
       return invoke(false, (db) => db ? (db.query(query).get(...identity, cardId) ?? null) : null)
+    },
+    getSchedule(scope) {
+      const identity = checkScope(scope)
+      return invoke(false, (db, version) => {
+        if (!db || version === BASE_VERSION) return null
+        const row = db.query(`SELECT plan FROM study_schedules WHERE ${SCOPE}`).get(...identity)
+        return row ? decodeSchedule(row.plan) : null
+      })
+    },
+    replaceSchedule(scope, plan) {
+      const identity = checkScope(scope)
+      if (!validSchedule(plan)) throw invalid()
+      const json = JSON.stringify(plan)
+      if (Buffer.byteLength(json) > SCHEDULE_BYTES) throw invalid()
+      return invoke(true, (db, _version, generation) => {
+        if (!db) throw unavailable()
+        return db.transaction(() => {
+          // The schema change and first schedule are committed together. Read
+          // the version under the write transaction before DDL.
+          if (passMeta(db, generation).version === BASE_VERSION) {
+            db.exec(`${schedule}; PRAGMA user_version=${SCHEDULE_VERSION};`)
+          }
+          const exists = db.query(`SELECT 1 FROM study_schedules WHERE ${SCOPE}`).get(...identity)
+          if (!exists && (db.query('SELECT count(*) AS size FROM study_schedules').get().size >= TOTAL ||
+              db.query('SELECT count(*) AS size FROM study_schedules WHERE user_id=?').get(identity[0]).size >= PER_USER)) {
+            throw new StudyError('SCHEDULE_LIMIT')
+          }
+          db.run(`INSERT INTO study_schedules VALUES (?,?,?,?,?)
+            ON CONFLICT(user_id,user_created_at_ms,item_id,item_created_at_ms) DO UPDATE SET plan=excluded.plan`, ...identity, json)
+          return plan
+        }).immediate()
+      })
     },
     // Call only after the main database is shut down (normally at process exit).
     close() {

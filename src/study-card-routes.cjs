@@ -13,6 +13,7 @@ const errorStatuses = new Map([
   ['INVALID_INPUT', 400],
   ['POSITION_UNAVAILABLE', 409],
   ['CARD_LIMIT', 409],
+  ['SCHEDULE_LIMIT', 409],
   ['STUDY_BUSY', 503],
   ['STUDY_UNAVAILABLE', 503]
 ])
@@ -92,39 +93,53 @@ function toQuestion(card) {
   return { id: card.id, question: card.question, position: card.position, createdAt: card.createdAt }
 }
 
+function requestIdentity(req) {
+  const authenticatedId = req.user?.id
+  if (typeof authenticatedId !== 'string' || !itemIdPattern.test(authenticatedId)) fail('UNAUTHENTICATED')
+  const { id } = req.params
+  if (typeof id !== 'string' || !itemIdPattern.test(id)) fail('INVALID_INPUT')
+  return { authenticatedId, id }
+}
+
+function withStudyBook(database, { authenticatedId, id }, readProgress, work) {
+  return database.sequelize.transaction(async (transaction) => {
+    const user = await database.userModel.findByPk(authenticatedId, { transaction })
+    if (!user || !user.isActive || user.isLocked || !studyCardAccountTypes.has(user.type)) fail('FORBIDDEN')
+    const item = await database.libraryItemModel.findByPk(id, { transaction })
+    if (!item?.isBook || item.isMissing || item.isInvalid) fail('NOT_FOUND')
+    item.media = await item.getMedia({ transaction })
+    if (!item.media || !user.checkCanAccessLibraryItem(item)) fail('NOT_FOUND')
+    const progress = readProgress ? await database.mediaProgressModel.findOne({
+      where: { userId: user.id, mediaItemType: 'book', mediaItemId: item.media.id },
+      order: [['updatedAt', 'DESC'], ['id', 'ASC']],
+      transaction
+    }) : null
+
+    // The main library authorization and progress above use one read
+    // snapshot. The study operation below is synchronous.
+    const scope = toScope(user, item)
+    if (!global.DopameStudyStore) fail('STUDY_UNAVAILABLE')
+    return work({ item, scope, progress, store: global.DopameStudyStore })
+  })
+}
+
+function respondStudyException(res, error) {
+  const code = error?.code ?? error?.original?.code
+  if (code === 'INVALID_PARAMETERS') return respondError(res, 'INVALID_INPUT')
+  return respondError(res, /^SQLITE_(?:BUSY|LOCKED)(?:_|$)/.test(code ?? '') ? 'STUDY_BUSY' : code)
+}
+
 function registerStudyCardRoutes(router, database) {
   const routes = (action) => async (req, res) => {
     res.set('Cache-Control', 'no-store')
     try {
-      const authenticatedId = req.user?.id
-      if (typeof authenticatedId !== 'string' || !itemIdPattern.test(authenticatedId)) fail('UNAUTHENTICATED')
-      const { id, cardId } = req.params
-      if (typeof id !== 'string' || !itemIdPattern.test(id) || (cardId !== undefined && !cardIdPattern.test(cardId))) fail('INVALID_INPUT')
+      const identity = requestIdentity(req)
+      const { cardId } = req.params
+      if (cardId !== undefined && !cardIdPattern.test(cardId)) fail('INVALID_INPUT')
       const body = action === 'create' ? parseCreate(req.body) : null
       const page = action === 'list' ? parseList(req.query) : null
-      const store = global.DopameStudyStore
 
-      const value = await database.sequelize.transaction(async (transaction) => {
-        const user = await database.userModel.findByPk(authenticatedId, { transaction })
-        if (!user || !user.isActive || user.isLocked || !studyCardAccountTypes.has(user.type)) fail('FORBIDDEN')
-
-        const item = await database.libraryItemModel.findByPk(id, { transaction })
-        if (!item?.isBook || item.isMissing || item.isInvalid) fail('NOT_FOUND')
-        item.media = await item.getMedia({ transaction })
-        if (!item.media || !user.checkCanAccessLibraryItem(item)) fail('NOT_FOUND')
-
-        const progress = action === 'create'
-          ? await database.mediaProgressModel.findOne({
-            where: { userId: user.id, mediaItemType: 'book', mediaItemId: item.media.id },
-            order: [['updatedAt', 'DESC'], ['id', 'ASC']],
-            transaction
-          })
-          : null
-
-        // The main library authorization and progress above use a single
-        // SQLite read snapshot. The study operation below is synchronous.
-        const scope = toScope(user, item)
-        if (!store) fail('STUDY_UNAVAILABLE')
+      const value = await withStudyBook(database, identity, action === 'create', ({ item, scope, progress, store }) => {
         if (action === 'list') {
           const { cards, nextCursor } = store.list(scope, page.limit, page.cursor)
           return { cards: cards.map(toQuestion), nextCursor }
@@ -143,9 +158,7 @@ function registerStudyCardRoutes(router, database) {
       return res.status(action === 'create' ? 201 : 200).json(value)
     } catch (error) {
       // Never reflect storage exceptions, absolute paths, or submitted text.
-      const code = error?.code ?? error?.original?.code
-      if (code === 'INVALID_PARAMETERS') return respondError(res, 'INVALID_INPUT')
-      return respondError(res, /^SQLITE_(?:BUSY|LOCKED)(?:_|$)/.test(code ?? '') ? 'STUDY_BUSY' : code)
+      return respondStudyException(res, error)
     }
   }
   router.get(bookPath, routes('list'))
@@ -156,3 +169,7 @@ function registerStudyCardRoutes(router, database) {
 
 module.exports = registerStudyCardRoutes
 module.exports.prepareRequest = prepareRequest
+module.exports.requestIdentity = requestIdentity
+module.exports.withStudyBook = withStudyBook
+module.exports.fail = fail
+module.exports.respondStudyException = respondStudyException

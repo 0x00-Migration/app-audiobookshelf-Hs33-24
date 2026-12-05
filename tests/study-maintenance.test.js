@@ -81,6 +81,9 @@ test('strict streaming archive round trips two binary members and validates its 
 test('manifest rejects duplicates including decoded keys, extra fields and unknown format versions', () => {
   const good = JSON.stringify(manifest)
   expect(parseManifest(Buffer.from(good))).toEqual(manifest)
+  const v2 = { ...manifest, study: { ...manifest.study, schemaVersion: 2 } }
+  expect(parseManifest(Buffer.from(JSON.stringify(v2)))).toEqual(v2)
+  expect(() => parseManifest(Buffer.from(JSON.stringify({ ...v2, study: { ...v2.study, schemaVersion: 3 } })))).toThrow(ArchiveDataError)
   for (const bad of [
     good.replace('"formatVersion":1', '"formatVersion":1,"formatVersion":1'),
     good.replace('"formatVersion":1', '"formatVersion":1,"\\u0066ormatVersion":1'),

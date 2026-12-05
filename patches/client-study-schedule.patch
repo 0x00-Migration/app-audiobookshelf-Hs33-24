@@ -1,0 +1,273 @@
+diff --git a/components/modals/StudyScheduleModal.vue b/components/modals/StudyScheduleModal.vue
+new file mode 100644
+index 0000000..323d4a2
+--- /dev/null
++++ b/components/modals/StudyScheduleModal.vue
+@@ -0,0 +1,166 @@
++<template>
++  <modals-modal :value="value" name="study-schedule" :width="600" :content-margin-top="0" aria-labelledby="study-schedule-heading" @input="$emit('input', $event)">
++    <section v-if="value" class="rounded-lg bg-bg p-4 shadow-md overflow-y-auto" style="max-height: 80vh">
++      <h2 id="study-schedule-heading" class="text-xl font-semibold">{{ $strings.StudyScheduleTitle }}</h2>
++      <p class="text-sm text-gray-300 mt-2">{{ $strings.StudyScheduleHint }}</p>
++      <form v-if="loaded" class="mt-4" @submit.prevent="save">
++        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
++          <label for="study-start-date" class="text-sm font-medium">
++            {{ $strings.StudyScheduleStartDate }}
++            <input id="study-start-date" v-model.trim="startDate" type="text" maxlength="10" pattern="[0-9]{4}-[0-9]{2}-[0-9]{2}" placeholder="YYYY-MM-DD"
++              required :disabled="busy" class="mt-1 w-full rounded-md bg-primary border border-gray-600 px-2 py-2" />
++          </label>
++          <label for="study-end-date" class="text-sm font-medium">
++            {{ $strings.StudyScheduleDeadline }}
++            <input id="study-end-date" v-model.trim="endDate" type="text" maxlength="10" pattern="[0-9]{4}-[0-9]{2}-[0-9]{2}" placeholder="YYYY-MM-DD"
++              required :disabled="busy" class="mt-1 w-full rounded-md bg-primary border border-gray-600 px-2 py-2" />
++          </label>
++          <label for="study-daily-minutes" class="text-sm font-medium">
++            {{ $strings.StudyScheduleDailyMinutes }}
++            <input id="study-daily-minutes" v-model.trim="minutesPerDay" type="text" inputmode="numeric" maxlength="4" pattern="[0-9]{1,4}"
++              required :disabled="busy" class="mt-1 w-full rounded-md bg-primary border border-gray-600 px-2 py-2" />
++          </label>
++        </div>
++        <div class="mt-3 flex flex-wrap items-center gap-3">
++          <ui-btn type="submit" small color="bg-success" :disabled="busy" :loading="busy">
++            {{ $strings[schedule ? 'StudyScheduleReschedule' : 'StudyScheduleSave'] }}
++          </ui-btn>
++          <p class="text-sm text-gray-300">{{ $getString('StudyScheduleTimeZone', [timeZone]) }}</p>
++        </div>
++      </form>
++      <p v-if="busy && !loaded" role="status" class="text-sm mt-3">{{ $strings.StudyScheduleLoading }}</p>
++      <p v-if="failure" role="alert" class="text-sm text-warning mt-3">{{ $strings[failure] }}</p>
++      <ui-btn v-if="failure && !loaded" type="button" small class="mt-3" @click="load">{{ $strings.StudyScheduleRetry }}</ui-btn>
++      <div v-if="schedule" class="mt-4 border-t border-gray-700 pt-3">
++        <p v-if="!schedule.remainingMs" role="status" class="text-sm">{{ $strings.StudyScheduleFinished }}</p>
++        <p v-else-if="schedule.shortfallMs" role="status" class="text-sm text-warning">
++          {{ $getString('StudyScheduleShortfall', [time(schedule.shortfallMs)]) }}
++        </p>
++        <p v-else role="status" class="text-sm">{{ $getString('StudyScheduleRemaining', [time(schedule.remainingMs)]) }}</p>
++        <table v-if="schedule.days.length" class="w-full text-sm mt-3">
++          <caption class="sr-only">{{ $strings.StudyScheduleTitle }}</caption>
++          <thead>
++            <tr class="text-left text-gray-300">
++              <th scope="col" class="py-1">{{ $strings.StudyScheduleDate }}</th>
++              <th scope="col" class="py-1">{{ $strings.StudyScheduleAudioRange }}</th>
++            </tr>
++          </thead>
++          <tbody>
++            <tr v-for="day in schedule.days" :key="day.date" class="border-t border-gray-700">
++              <th scope="row" class="py-2 text-left font-normal">{{ day.date }}</th>
++              <td class="py-2">{{ time(day.startMs) }} – {{ time(day.endMs) }}</td>
++            </tr>
++          </tbody>
++        </table>
++      </div>
++    </section>
++  </modals-modal>
++</template>
++
++<script>
++const errors = {
++  INVALID_INPUT: 'StudyScheduleInvalid',
++  UNAUTHENTICATED: 'StudyScheduleNoAccess',
++  FORBIDDEN: 'StudyScheduleNoAccess',
++  NOT_FOUND: 'StudyScheduleNoAccess',
++  POSITION_UNAVAILABLE: 'StudyScheduleUnavailable',
++  SCHEDULE_LIMIT: 'StudyScheduleLimit',
++  STUDY_BUSY: 'StudyScheduleBusy'
++}
++
++function calendarDate(timeZone) {
++  const formatter = new Intl.DateTimeFormat('en-CA', {
++    timeZone, calendar: 'gregory', numberingSystem: 'latn', year: 'numeric', month: '2-digit', day: '2-digit'
++  })
++  const parts = Object.fromEntries(formatter.formatToParts().map(({ type, value }) => [type, value]))
++  return [parts.year, parts.month, parts.day].join('-')
++}
++
++export default {
++  props: {
++    value: Boolean,
++    contextKey: { type: String, required: true },
++    itemId: { type: String, required: true }
++  },
++  data() {
++    return {
++      schedule: null,
++      startDate: '',
++      endDate: '',
++      timeZone: '',
++      minutesPerDay: '30',
++      generation: 0,
++      busy: false,
++      loaded: false,
++      failure: ''
++    }
++  },
++  computed: {
++    endpoint() {
++      return '/api/items/' + encodeURIComponent(this.itemId) + '/study-schedule'
++    }
++  },
++  watch: {
++    value(open) {
++      if (open) this.load()
++      else this.generation++
++    },
++    contextKey() {
++      this.generation++
++      this.schedule = null
++      this.loaded = false
++      this.busy = false
++    }
++  },
++  beforeDestroy() {
++    this.generation++
++  },
++  methods: {
++    time(ms) {
++      return this.$secondsToTimestamp(ms / 1000, false)
++    },
++    setSchedule(schedule) {
++      this.schedule = schedule
++      this.timeZone = schedule?.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
++      this.startDate = schedule?.startDate || calendarDate(this.timeZone)
++      this.endDate = schedule?.endDate || this.startDate
++      this.minutesPerDay = String(schedule?.minutesPerDay ?? 30)
++    },
++    active(generation) {
++      return this.value && this.generation === generation
++    },
++    async load() {
++      const generation = ++this.generation
++      this.loaded = false
++      this.busy = true
++      this.failure = ''
++      this.schedule = null
++      try {
++        const data = await this.$axios.$get(this.endpoint)
++        if (!this.active(generation)) return
++        this.setSchedule(data.schedule)
++        this.loaded = true
++      } catch (error) {
++        if (this.active(generation)) this.failure = errors[error?.response?.data?.error?.code] || 'StudyScheduleUnavailable'
++      } finally {
++        if (this.active(generation)) this.busy = false
++      }
++    },
++    async save() {
++      if (this.busy || !this.loaded) return
++      const generation = this.generation
++      const { startDate, endDate, minutesPerDay, timeZone } = this
++      this.busy = true
++      this.failure = ''
++      try {
++        const data = await this.$axios.$post(this.endpoint, { startDate, endDate, minutesPerDay: Number(minutesPerDay), timeZone })
++        if (this.active(generation)) this.setSchedule(data.schedule)
++      } catch (error) {
++        if (this.active(generation)) this.failure = errors[error?.response?.data?.error?.code] || 'StudyScheduleUnavailable'
++      } finally {
++        if (this.active(generation)) this.busy = false
++      }
++    }
++  }
++}
++</script>
+diff --git a/pages/item/_id/index.vue b/pages/item/_id/index.vue
+index bb0b456..19d3040 100644
+--- a/pages/item/_id/index.vue
++++ b/pages/item/_id/index.vue
+@@ -100,6 +100,10 @@
+               {{ $strings.StudyCardsTitle }}
+             </ui-btn>
+ 
++            <ui-btn v-if="canUseStudyCards" type="button" small class="h-9 mr-2" @click="showStudyScheduleModal = true">
++              {{ $strings.StudyScheduleTitle }}
++            </ui-btn>
++
+             <ui-tooltip v-if="showQueueBtn" :text="isQueued ? $strings.ButtonQueueRemoveItem : $strings.ButtonQueueAddItem" direction="top">
+               <ui-icon-btn :icon="isQueued ? 'playlist_add_check' : 'playlist_play'" :bg-color="isQueued ? 'bg-primary' : 'bg-success/60'" class="mx-0.5" :class="isQueued ? 'text-success' : ''" @click="queueBtnClick" />
+             </ui-tooltip>
+@@ -147,6 +151,7 @@
+ 
+     <modals-podcast-episode-feed v-model="showPodcastEpisodeFeed" :library-item="libraryItem" :episodes="podcastFeedEpisodes" :download-queue="episodeDownloadsQueued" :episodes-downloading="episodesDownloading" />
+     <modals-bookmarks-modal v-model="showBookmarksModal" :bookmarks="bookmarks" :playback-rate="1" :library-item-id="libraryItemId" hide-create @select="selectBookmark" />
++    <modals-study-schedule-modal v-model="showStudyScheduleModal" :context-key="studyCardsContext || ''" :item-id="libraryItemId" />
+     <modals-study-cards-modal
+       v-model="showStudyCardsModal"
+       :context-key="studyCardsContext || ''"
+@@ -192,6 +197,7 @@ export default {
+       episodeDownloadsQueued: [],
+       showBookmarksModal: false,
+       showStudyCardsModal: false,
++      showStudyScheduleModal: false,
+       studyCardsContextGeneration: 0,
+       isDescriptionClamped: false,
+       showFullDescription: false
+@@ -200,6 +206,7 @@ export default {
+   watch: {
+     studyCardsContext() {
+       this.showStudyCardsModal = false
++      this.showStudyScheduleModal = false
+       this.studyCardsContextGeneration++
+     }
+   },
+diff --git a/strings/en-us.json b/strings/en-us.json
+index 52d325c..a513e0e 100644
+--- a/strings/en-us.json
++++ b/strings/en-us.json
+@@ -1167,6 +1167,26 @@
+   "ToastUserDeleteSuccess": "User deleted",
+   "ToastUserPasswordChangeSuccess": "Password changed successfully",
+   "ToastUserPasswordMismatch": "Passwords do not match",
++  "StudyScheduleTitle": "Listening schedule",
++  "StudyScheduleHint": "Plan the remaining audio at 1× from your last saved position. The deadline is included.",
++  "StudyScheduleStartDate": "Start date",
++  "StudyScheduleDeadline": "Deadline",
++  "StudyScheduleDailyMinutes": "Minutes per day",
++  "StudyScheduleTimeZone": "Time zone {0}",
++  "StudyScheduleSave": "Save schedule",
++  "StudyScheduleReschedule": "Reschedule",
++  "StudyScheduleLoading": "Loading schedule…",
++  "StudyScheduleRetry": "Retry",
++  "StudyScheduleInvalid": "Enter valid dates from today onward, a span of up to 366 days, and 1–1440 minutes per day.",
++  "StudyScheduleNoAccess": "This schedule is no longer accessible.",
++  "StudyScheduleUnavailable": "Listening schedule is unavailable for this book.",
++  "StudyScheduleLimit": "The listening schedule limit has been reached.",
++  "StudyScheduleBusy": "Listening schedules are busy. Try again shortly.",
++  "StudyScheduleFinished": "This book is complete. No listening remains.",
++  "StudyScheduleShortfall": "Budget shortfall. {0} of audio is still unscheduled.",
++  "StudyScheduleRemaining": "All {0} of remaining audio is scheduled.",
++  "StudyScheduleDate": "Date",
++  "StudyScheduleAudioRange": "Audio range",
+   "ToastUserPasswordMustChange": "New password cannot match old password",
+   "ToastUserRootRequireName": "Must enter a root username",
+   "TooltipAddChapters": "Add chapter(s)",
+diff --git a/strings/zh-cn.json b/strings/zh-cn.json
+index 073be07..b88dd1a 100644
+--- a/strings/zh-cn.json
++++ b/strings/zh-cn.json
+@@ -1167,6 +1167,26 @@
+   "ToastUserDeleteSuccess": "用户已删除",
+   "ToastUserPasswordChangeSuccess": "密码修改成功",
+   "ToastUserPasswordMismatch": "密码不匹配",
++  "StudyScheduleTitle": "听书日程",
++  "StudyScheduleHint": "从上次保存的位置按 1 倍速安排剩余音频，截止日计入日程。",
++  "StudyScheduleStartDate": "开始日期",
++  "StudyScheduleDeadline": "截止日期",
++  "StudyScheduleDailyMinutes": "每天分钟数",
++  "StudyScheduleTimeZone": "时区 {0}",
++  "StudyScheduleSave": "保存日程",
++  "StudyScheduleReschedule": "重新排程",
++  "StudyScheduleLoading": "正在加载听书日程…",
++  "StudyScheduleRetry": "重试",
++  "StudyScheduleInvalid": "请输入从今天起最多 366 天的有效日期，并设置每天 1–1440 分钟。",
++  "StudyScheduleNoAccess": "你已无法访问此听书日程。",
++  "StudyScheduleUnavailable": "这本书暂时无法安排听书日程。",
++  "StudyScheduleLimit": "听书日程数量已达上限。",
++  "StudyScheduleBusy": "听书日程正忙，请稍后重试。",
++  "StudyScheduleFinished": "本书已听完，无剩余音频。",
++  "StudyScheduleShortfall": "预算不足，还有 {0} 的音频未排入日程。",
++  "StudyScheduleRemaining": "剩余 {0} 的音频已排入日程。",
++  "StudyScheduleDate": "日期",
++  "StudyScheduleAudioRange": "音频区间",
+   "ToastUserPasswordMustChange": "新密码不能与旧密码相同",
+   "ToastUserRootRequireName": "必须输入 root 用户名",
+   "TooltipAddChapters": "添加章节",
