@@ -1,0 +1,267 @@
+diff --git a/components/modals/StudyReviewModal.vue b/components/modals/StudyReviewModal.vue
+new file mode 100644
+index 0000000..9e9b11d
+--- /dev/null
++++ b/components/modals/StudyReviewModal.vue
+@@ -0,0 +1,145 @@
++<template>
++  <modals-modal :value="value" name="study-review" :width="600" :content-margin-top="0" aria-labelledby="study-review-heading" @input="$emit('input', $event)">
++    <section v-if="value" class="rounded-lg bg-bg p-4 shadow-md overflow-y-auto" style="max-height: 80vh">
++      <h2 id="study-review-heading" class="text-xl font-semibold">{{ $strings.StudyReviewTitle }}</h2>
++      <div v-if="loaded" class="flex flex-wrap items-end gap-2 mt-3">
++        <label class="text-sm font-medium" for="study-review-timezone">
++          {{ $strings.StudyReviewTimeZone }}
++          <input id="study-review-timezone" v-model.trim="timeZone" type="text" maxlength="100" :disabled="busy"
++            placeholder="America/New_York" class="block rounded-md bg-primary border border-gray-600 px-2 py-1" />
++        </label>
++        <ui-btn type="button" small :disabled="busy" @click="load(0)">{{ $strings.StudyReviewRefresh }}</ui-btn>
++      </div>
++      <p v-if="busy && !loaded" role="status" class="text-sm mt-3">{{ $strings.StudyReviewLoading }}</p>
++      <p v-if="failure" role="alert" class="text-sm text-warning mt-3">{{ $strings[failure] }}</p>
++      <ui-btn v-if="failure && !loaded" type="button" small class="mt-3" @click="load(0)">{{ $strings.StudyReviewRefresh }}</ui-btn>
++      <p v-if="loaded && !bookmarks.length" class="text-sm mt-3">{{ $strings.StudyReviewEmpty }}</p>
++      <ul v-if="bookmarks.length" class="mt-3 divide-y divide-gray-700">
++        <li v-for="bookmark in bookmarks" :key="bookmark.time + ':' + bookmark.createdAt" class="py-3">
++          <p class="font-semibold break-words">{{ bookmark.title || $strings.StudyReviewUntitled }}</p>
++          <p class="text-sm mt-1">
++            {{ $secondsToTimestamp(bookmark.time) }}
++            <template v-if="bookmark.review">
++              · {{ $strings[bookmark.review.isDue ? 'StudyReviewDue' : 'StudyReviewUpcoming'] }}
++              · {{ $getString('StudyReviewNext', [bookmark.review.nextReviewDate, bookmark.review.timeZone]) }}
++            </template>
++          </p>
++          <div class="flex flex-wrap gap-2 mt-2">
++            <ui-btn v-if="!bookmark.review" color="bg-success" type="button" small :disabled="busy" @click="change('enqueue', bookmark)">
++              {{ $strings.StudyReviewAdd }}
++            </ui-btn>
++            <template v-else>
++              <ui-btn type="button" small :disabled="busy" @click="change('position', bookmark)">{{ $strings.StudyReviewPlay }}</ui-btn>
++              <ui-btn v-if="bookmark.review.isDue" type="button" small :disabled="busy" @click="change('relisten', bookmark)">{{ $strings.StudyReviewRelisten }}</ui-btn>
++              <ui-btn v-if="bookmark.review.isDue" type="button" small :disabled="busy" @click="change('mastered', bookmark)">{{ $strings.StudyReviewMastered }}</ui-btn>
++            </template>
++          </div>
++        </li>
++      </ul>
++      <div v-if="offset || nextOffset !== null" class="flex flex-wrap gap-2 mt-2">
++        <ui-btn v-if="offset" type="button" small :disabled="busy" @click="load(Math.max(0, offset - 50))">{{ $strings.StudyReviewPrevious }}</ui-btn>
++        <ui-btn v-if="nextOffset !== null" type="button" small :disabled="busy" @click="load(nextOffset)">{{ $strings.StudyReviewNextPage }}</ui-btn>
++      </div>
++    </section>
++  </modals-modal>
++</template>
++
++<script>
++const errors = {
++  INVALID_INPUT: 'StudyReviewInvalid',
++  UNAUTHENTICATED: 'StudyReviewUnavailable',
++  FORBIDDEN: 'StudyReviewUnavailable',
++  NOT_FOUND: 'StudyReviewMissing',
++  POSITION_UNAVAILABLE: 'StudyReviewUnavailable',
++  REVIEW_LIMIT: 'StudyReviewLimit',
++  REVIEW_NOT_DUE: 'StudyReviewNotDue',
++  STUDY_BUSY: 'StudyReviewBusy'
++}
++
++export default {
++  props: {
++    value: Boolean,
++    contextKey: { type: String, required: true },
++    itemId: { type: String, required: true }
++  },
++  data() {
++    return { bookmarks: [], offset: 0, nextOffset: null, timeZone: '', loaded: false, busy: false, failure: '', generation: 0 }
++  },
++  computed: {
++    endpoint() {
++      return '/api/items/' + encodeURIComponent(this.itemId) + '/study-review'
++    }
++  },
++  watch: {
++    value(open) {
++      this.reset()
++      if (open) this.load(0)
++    },
++    contextKey() {
++      this.reset()
++      if (this.value) this.load(0)
++    }
++  },
++  beforeDestroy() {
++    this.reset()
++  },
++  methods: {
++    reset() {
++      this.generation++
++      this.bookmarks = []
++      this.offset = 0
++      this.nextOffset = null
++      this.timeZone = ''
++      this.loaded = false
++      this.busy = false
++      this.failure = ''
++    },
++    async run(request, apply) {
++      if (this.busy || !this.value || !this.contextKey) return
++      const generation = this.generation
++      const contextKey = this.contextKey
++      const current = () => this.value && generation === this.generation && contextKey === this.contextKey
++      this.busy = true
++      this.failure = ''
++      try {
++        const result = await request()
++        if (current()) apply(result)
++      } catch (error) {
++        if (!current()) return
++        const code = error?.response?.data?.error?.code
++        if (['UNAUTHENTICATED', 'FORBIDDEN'].includes(code) || error?.response?.status === 401) this.reset()
++        this.failure = Object.hasOwn(errors, code) ? errors[code] : 'StudyReviewUnavailable'
++      } finally {
++        if (current()) this.busy = false
++      }
++    },
++    load(offset) {
++      return this.run(
++        () => this.$axios.$get(this.endpoint, { params: { offset } }),
++        (result) => {
++          this.bookmarks = result.bookmarks
++          this.offset = offset
++          this.nextOffset = result.nextOffset
++          if (!this.loaded) this.timeZone = result.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
++          this.loaded = true
++        }
++      )
++    },
++    change(action, bookmark) {
++      const { time, createdAt } = bookmark
++      const body = { action, time, createdAt }
++      if (action === 'enqueue') body.timeZone = this.timeZone
++      return this.run(
++        () => this.$axios.$post(this.endpoint, body),
++        (result) => {
++          if (action === 'position') {
++            this.$emit('locate', { position: result.position, contextKey: this.contextKey })
++          } else {
++            bookmark.review = result.review
++          }
++        }
++      )
++    }
++  }
++}
++</script>
+diff --git a/pages/item/_id/index.vue b/pages/item/_id/index.vue
+index 19d3040..3eaea92 100644
+--- a/pages/item/_id/index.vue
++++ b/pages/item/_id/index.vue
+@@ -104,6 +104,10 @@
+               {{ $strings.StudyScheduleTitle }}
+             </ui-btn>
+ 
++            <ui-btn v-if="canUseStudyCards" type="button" small class="h-9 mr-2" @click="showStudyReviewModal = true">
++              {{ $strings.StudyReviewTitle }}
++            </ui-btn>
++
+             <ui-tooltip v-if="showQueueBtn" :text="isQueued ? $strings.ButtonQueueRemoveItem : $strings.ButtonQueueAddItem" direction="top">
+               <ui-icon-btn :icon="isQueued ? 'playlist_add_check' : 'playlist_play'" :bg-color="isQueued ? 'bg-primary' : 'bg-success/60'" class="mx-0.5" :class="isQueued ? 'text-success' : ''" @click="queueBtnClick" />
+             </ui-tooltip>
+@@ -152,6 +156,7 @@
+     <modals-podcast-episode-feed v-model="showPodcastEpisodeFeed" :library-item="libraryItem" :episodes="podcastFeedEpisodes" :download-queue="episodeDownloadsQueued" :episodes-downloading="episodesDownloading" />
+     <modals-bookmarks-modal v-model="showBookmarksModal" :bookmarks="bookmarks" :playback-rate="1" :library-item-id="libraryItemId" hide-create @select="selectBookmark" />
+     <modals-study-schedule-modal v-model="showStudyScheduleModal" :context-key="studyCardsContext || ''" :item-id="libraryItemId" />
++    <modals-study-review-modal v-model="showStudyReviewModal" :context-key="studyCardsContext || ''" :item-id="libraryItemId" @locate="locateStudyReview" />
+     <modals-study-cards-modal
+       v-model="showStudyCardsModal"
+       :context-key="studyCardsContext || ''"
+@@ -198,6 +203,7 @@ export default {
+       showBookmarksModal: false,
+       showStudyCardsModal: false,
+       showStudyScheduleModal: false,
++      showStudyReviewModal: false,
+       studyCardsContextGeneration: 0,
+       isDescriptionClamped: false,
+       showFullDescription: false
+@@ -207,6 +213,7 @@ export default {
+     studyCardsContext() {
+       this.showStudyCardsModal = false
+       this.showStudyScheduleModal = false
++      this.showStudyReviewModal = false
+       this.studyCardsContextGeneration++
+     }
+   },
+@@ -466,6 +473,12 @@ export default {
+     }
+   },
+   methods: {
++    locateStudyReview({ position, contextKey }) {
++      if (!this.showStudyReviewModal || contextKey !== this.studyCardsContext) return
++      const generation = this.studyCardsContextGeneration
++      this.showStudyReviewModal = false
++      this.selectBookmark({ time: position }, () => contextKey === this.studyCardsContext && generation === this.studyCardsContextGeneration)
++    },
+     locateStudyCard({ position, contextKey }) {
+       if (!this.showStudyCardsModal || contextKey !== this.studyCardsContext) return
+       const generation = this.studyCardsContextGeneration
+diff --git a/strings/en-us.json b/strings/en-us.json
+index a513e0e..68b7d15 100644
+--- a/strings/en-us.json
++++ b/strings/en-us.json
+@@ -1187,6 +1187,27 @@
+   "StudyScheduleRemaining": "All {0} of remaining audio is scheduled.",
+   "StudyScheduleDate": "Date",
+   "StudyScheduleAudioRange": "Audio range",
++  "StudyReviewTitle": "Due review",
++  "StudyReviewTimeZone": "Time zone",
++  "StudyReviewRefresh": "Refresh",
++  "StudyReviewLoading": "Loading bookmarks…",
++  "StudyReviewEmpty": "No audio bookmarks. Create a bookmark from the player to add it to review.",
++  "StudyReviewUntitled": "Audio bookmark",
++  "StudyReviewDue": "Due",
++  "StudyReviewUpcoming": "Upcoming",
++  "StudyReviewNext": "Next review: {0} ({1})",
++  "StudyReviewAdd": "Add to review",
++  "StudyReviewPlay": "Play from bookmark",
++  "StudyReviewRelisten": "Re-listen",
++  "StudyReviewMastered": "Mastered",
++  "StudyReviewPrevious": "Previous",
++  "StudyReviewNextPage": "Next",
++  "StudyReviewInvalid": "Enter a valid time zone, such as Asia/Shanghai.",
++  "StudyReviewUnavailable": "Book review is unavailable.",
++  "StudyReviewMissing": "This bookmark is no longer available. Refresh the list.",
++  "StudyReviewLimit": "The bookmark review limit has been reached.",
++  "StudyReviewNotDue": "This bookmark is not due for review. Refresh the list.",
++  "StudyReviewBusy": "Bookmarks are busy. Try again shortly.",
+   "ToastUserPasswordMustChange": "New password cannot match old password",
+   "ToastUserRootRequireName": "Must enter a root username",
+   "TooltipAddChapters": "Add chapter(s)",
+diff --git a/strings/zh-cn.json b/strings/zh-cn.json
+index b88dd1a..12dd72b 100644
+--- a/strings/zh-cn.json
++++ b/strings/zh-cn.json
+@@ -1187,6 +1187,27 @@
+   "StudyScheduleRemaining": "剩余 {0} 的音频已排入日程。",
+   "StudyScheduleDate": "日期",
+   "StudyScheduleAudioRange": "音频区间",
++  "StudyReviewTitle": "到期复习",
++  "StudyReviewTimeZone": "时区",
++  "StudyReviewRefresh": "刷新",
++  "StudyReviewLoading": "正在加载书签…",
++  "StudyReviewEmpty": "还没有音频书签。请在播放器中创建书签，再加入复习。",
++  "StudyReviewUntitled": "音频书签",
++  "StudyReviewDue": "到期",
++  "StudyReviewUpcoming": "未到期",
++  "StudyReviewNext": "下次复习：{0}（{1}）",
++  "StudyReviewAdd": "加入复习",
++  "StudyReviewPlay": "从书签播放",
++  "StudyReviewRelisten": "重听",
++  "StudyReviewMastered": "掌握",
++  "StudyReviewPrevious": "上一页",
++  "StudyReviewNextPage": "下一页",
++  "StudyReviewInvalid": "请输入有效时区，例如 Asia/Shanghai。",
++  "StudyReviewUnavailable": "暂时无法访问这本书的复习。",
++  "StudyReviewMissing": "书签已不可用，请刷新列表。",
++  "StudyReviewLimit": "书签复习数量已达上限。",
++  "StudyReviewNotDue": "书签还未到复习日期，请刷新列表。",
++  "StudyReviewBusy": "书签复习正忙，请稍后重试。",
+   "ToastUserPasswordMustChange": "新密码不能与旧密码相同",
+   "ToastUserRootRequireName": "必须输入 root 用户名",
+   "TooltipAddChapters": "添加章节",

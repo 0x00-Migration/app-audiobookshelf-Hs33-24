@@ -164,7 +164,7 @@ function parseManifest(bytes) {
     requireArchive(Number.isSafeInteger(member.size) && member.size > 0 && member.size <= LIMITS[name + '.sqlite'])
     requireArchive(isDigest(member.sha256))
   }
-  requireArchive(isVersion(manifest.main.schemaVersion) && [1, 2].includes(manifest.study.schemaVersion))
+  requireArchive(isVersion(manifest.main.schemaVersion) && [1, 2, 3].includes(manifest.study.schemaVersion))
   return manifest
 }
 

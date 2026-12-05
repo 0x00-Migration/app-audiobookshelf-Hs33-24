@@ -7,12 +7,14 @@ const {
   publishNoReplace, syncDirectory
 } = require('./study-platform.cjs')
 const { validSchedule } = require('./study-schedule.cjs')
+const { validReviewSource, validReview, advanceReview } = require('./study-review.cjs')
 
 const DATABASE = 'study.sqlite'
 const MAIN = 'absdatabase.sqlite'
 const STAGING = '.study-init'
 const BASE_VERSION = 1
 const SCHEDULE_VERSION = 2
+const REVIEW_VERSION = 3
 const SCHEDULE_BYTES = 65536
 const PAGE_SIZE = 4096
 const PAGE_LIMIT = 65536
@@ -57,6 +59,25 @@ const schedule = `CREATE TABLE study_schedules (
   PRIMARY KEY (user_id, user_created_at_ms, item_id, item_created_at_ms)
 ) WITHOUT ROWID, STRICT`
 const SCHEDULE_ENTRIES = [...SCHEMA_ENTRIES, ['study_schedules', 'table', 'study_schedules', schedule]]
+
+const reviews = `CREATE TABLE study_reviews (
+  user_id TEXT NOT NULL CHECK(length(user_id) BETWEEN 1 AND 128),
+  user_created_at_ms INTEGER NOT NULL CHECK(user_created_at_ms BETWEEN 0 AND 9007199254740991),
+  item_id TEXT NOT NULL CHECK(length(item_id) BETWEEN 1 AND 128),
+  item_created_at_ms INTEGER NOT NULL CHECK(item_created_at_ms BETWEEN 0 AND 9007199254740991),
+  bookmark_time REAL NOT NULL CHECK(bookmark_time BETWEEN 0 AND 1.7976931348623157e308),
+  bookmark_created_at_ms INTEGER NOT NULL CHECK(bookmark_created_at_ms BETWEEN 0 AND 9007199254740991),
+  time_zone TEXT NOT NULL CHECK(length(CAST(time_zone AS BLOB)) BETWEEN 1 AND 100 AND instr(time_zone,char(0)) = 0),
+  stage INTEGER NOT NULL CHECK(stage BETWEEN 0 AND 3),
+  next_review_date TEXT NOT NULL CHECK(length(next_review_date) = 10 AND instr(next_review_date,char(0)) = 0),
+  PRIMARY KEY (user_id, user_created_at_ms, item_id, item_created_at_ms, bookmark_time, bookmark_created_at_ms)
+) WITHOUT ROWID, STRICT`
+const SCHEMAS = {
+  [BASE_VERSION]: SCHEMA_ENTRIES,
+  [SCHEDULE_VERSION]: SCHEDULE_ENTRIES,
+  [REVIEW_VERSION]: [...SCHEMA_ENTRIES, ['study_reviews', 'table', 'study_reviews', reviews], SCHEDULE_ENTRIES.at(-1)]
+}
+
 
 // Keep a bounded public error code for live calls while letting offline
 // restore distinguish an invalid payload from filesystem/runtime failures.
@@ -109,12 +130,12 @@ function isPosition(value) {
 
 function passMeta(db, expectedGeneration) {
   const { user_version: version } = db.query('PRAGMA user_version').get()
-  if (![BASE_VERSION, SCHEDULE_VERSION].includes(version) ||
+  const schema = SCHEMAS[version]
+  if (!schema ||
       db.query('PRAGMA page_size').get().page_size !== PAGE_SIZE ||
       db.query('PRAGMA page_count').get().page_count > PAGE_LIMIT) throw new InvalidStudyData()
 
-  const schema = version === BASE_VERSION ? SCHEMA_ENTRIES : SCHEDULE_ENTRIES
-  const rows = db.query('SELECT name,type,tbl_name,sql FROM sqlite_schema ORDER BY name COLLATE BINARY LIMIT 5').all()
+  const rows = db.query('SELECT name,type,tbl_name,sql FROM sqlite_schema ORDER BY name COLLATE BINARY LIMIT 6').all()
   if (rows.length !== schema.length ||
       rows.some((row, n) => [row.name, row.type, row.tbl_name, row.sql].some((value, col) => value !== schema[n][col]))) {
     throw new InvalidStudyData()
@@ -146,6 +167,23 @@ function checkScheduleRows(db) {
   }
 }
 
+function decodeReview(row) {
+  const source = { time: row.bookmark_time, createdAt: row.bookmark_created_at_ms }
+  const record = { timeZone: row.time_zone, stage: row.stage, nextReviewDate: row.next_review_date }
+  if (!validReviewSource(source) || !validReview(record)) throw new InvalidStudyData()
+  return { ...source, ...record }
+}
+
+function checkReviewRows(db) {
+  if (db.query('SELECT count(*) AS size FROM study_reviews').get().size > TOTAL ||
+      db.query('SELECT 1 FROM study_reviews GROUP BY user_id HAVING count(*) > ? LIMIT 1').get(PER_USER) ||
+      db.query('SELECT 1 FROM study_reviews GROUP BY user_id,item_id HAVING count(*) > ? LIMIT 1').get(PER_ITEM)) throw new InvalidStudyData()
+  for (const row of db.query('SELECT * FROM study_reviews').iterate()) {
+    if (!ID.test(row.user_id) || !ID.test(row.item_id) || !epoch(row.user_created_at_ms) || !epoch(row.item_created_at_ms)) throw new InvalidStudyData()
+    decodeReview(row)
+  }
+}
+
 function checkRestoredRows(db, version) {
   const integrity = db.query('PRAGMA integrity_check(1)').get()
   if (integrity?.integrity_check !== 'ok') throw new InvalidStudyData()
@@ -166,7 +204,8 @@ function checkRestoredRows(db, version) {
           text(row.answer, 2000, 8000) !== row.answer) throw new InvalidStudyData()
     } catch { throw new InvalidStudyData() }
   }
-  if (version === SCHEDULE_VERSION) checkScheduleRows(db)
+  if (version >= SCHEDULE_VERSION) checkScheduleRows(db)
+  if (version === REVIEW_VERSION) checkReviewRows(db)
 }
 
 function initializeStudySchema(db, generation) {
@@ -274,6 +313,15 @@ function createPair(handle, mainFile) {
 }
 
 const SCOPE = 'user_id=? AND user_created_at_ms=? AND item_id=? AND item_created_at_ms=?'
+const REVIEW_SCOPE = SCOPE + ' AND bookmark_time=? AND bookmark_created_at_ms=?'
+
+function studyReview(db, identity, source) {
+  const row = db.query(`SELECT * FROM study_reviews WHERE ${REVIEW_SCOPE}`).get(...identity, source.time, source.createdAt)
+  if (!row) return null
+  const { timeZone, stage, nextReviewDate } = decodeReview(row)
+  return { timeZone, stage, nextReviewDate }
+}
+
 
 function listCards(db, scope, limit, cursor) {
   const query = `SELECT id,question,position,created_at_ms AS createdAt FROM study_cards
@@ -380,6 +428,63 @@ function openStudyStore(handle) {
           db.run(`INSERT INTO study_schedules VALUES (?,?,?,?,?)
             ON CONFLICT(user_id,user_created_at_ms,item_id,item_created_at_ms) DO UPDATE SET plan=excluded.plan`, ...identity, json)
           return plan
+        }).immediate()
+      })
+    },
+    listReviews(scope) {
+      const identity = checkScope(scope)
+      return invoke(false, (db, version) => {
+        if (!db || version !== REVIEW_VERSION) return []
+        const rows = db.query(`SELECT * FROM study_reviews WHERE ${SCOPE} LIMIT ?`).all(...identity, PER_ITEM + 1)
+        if (rows.length > PER_ITEM) throw new InvalidStudyData()
+        return rows.map(decodeReview)
+      })
+    },
+    findReview(scope, source) {
+      const identity = checkScope(scope)
+      if (!validReviewSource(source)) throw invalid()
+      return invoke(false, (db, version) => db && version === REVIEW_VERSION ? studyReview(db, identity, source) : null)
+    },
+    enqueueReview(scope, source, initial) {
+      const identity = checkScope(scope)
+      if (!validReviewSource(source) || !initial || initial.stage !== 0 || !validReview(initial)) throw invalid()
+      return invoke(true, (db, _version, generation) => {
+        if (!db) throw unavailable()
+        return db.transaction(() => {
+          // Add only missing tables under the same write lock as first insert.
+          const { version } = passMeta(db, generation)
+          if (version === BASE_VERSION) db.exec(schedule)
+          if (version < REVIEW_VERSION) db.exec(`${reviews}; PRAGMA user_version=${REVIEW_VERSION};`)
+          const existing = studyReview(db, identity, source)
+          if (existing) return existing
+          const count = 'SELECT count(*) AS size FROM study_reviews'
+          if (db.query(count).get().size >= TOTAL ||
+              db.query(count + ' WHERE user_id=?').get(identity[0]).size >= PER_USER ||
+              db.query(count + ' WHERE user_id=? AND item_id=?').get(identity[0], identity[2]).size >= PER_ITEM) {
+            throw new StudyError('REVIEW_LIMIT')
+          }
+          db.run('INSERT INTO study_reviews VALUES (?,?,?,?,?,?,?,?,?)',
+            ...identity, source.time, source.createdAt, initial.timeZone, initial.stage, initial.nextReviewDate)
+          return initial
+        }).immediate()
+      })
+    },
+    advanceReview(scope, source, action, now) {
+      const identity = checkScope(scope)
+      if (!validReviewSource(source) || !['mastered', 'relisten'].includes(action) || !epoch(now)) throw invalid()
+      // In an unpaired root a request for a missing row must not initialize storage.
+      if (!this.findReview(scope, source)) return null
+      return invoke(true, (db, _version, generation) => {
+        if (!db) return null
+        return db.transaction(() => {
+          if (passMeta(db, generation).version !== REVIEW_VERSION) return null
+          const record = studyReview(db, identity, source)
+          if (!record) return null
+          const next = advanceReview(record, action, now)
+          if (!next) throw new StudyError('REVIEW_NOT_DUE')
+          db.run(`UPDATE study_reviews SET stage=?,next_review_date=? WHERE ${REVIEW_SCOPE}`,
+            next.stage, next.nextReviewDate, ...identity, source.time, source.createdAt)
+          return next
         }).immediate()
       })
     },

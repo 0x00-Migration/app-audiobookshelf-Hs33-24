@@ -136,4 +136,4 @@ function validSchedule(value) {
   return durationMs - cursor === shortfallMs
 }
 
-module.exports = { planSchedule, validSchedule }
+module.exports = { planSchedule, validSchedule, DAY_MS, calendarDate, dateNumber, localDateNumber, timeZoneFormatter }

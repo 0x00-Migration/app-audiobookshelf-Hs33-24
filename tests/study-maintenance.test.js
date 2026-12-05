@@ -83,7 +83,9 @@ test('manifest rejects duplicates including decoded keys, extra fields and unkno
   expect(parseManifest(Buffer.from(good))).toEqual(manifest)
   const v2 = { ...manifest, study: { ...manifest.study, schemaVersion: 2 } }
   expect(parseManifest(Buffer.from(JSON.stringify(v2)))).toEqual(v2)
-  expect(() => parseManifest(Buffer.from(JSON.stringify({ ...v2, study: { ...v2.study, schemaVersion: 3 } })))).toThrow(ArchiveDataError)
+  const v3 = { ...manifest, study: { ...manifest.study, schemaVersion: 3 } }
+  expect(parseManifest(Buffer.from(JSON.stringify(v3)))).toEqual(v3)
+  expect(() => parseManifest(Buffer.from(JSON.stringify({ ...v3, study: { ...v3.study, schemaVersion: 4 } })))).toThrow(ArchiveDataError)
   for (const bad of [
     good.replace('"formatVersion":1', '"formatVersion":1,"formatVersion":1'),
     good.replace('"formatVersion":1', '"formatVersion":1,"\\u0066ormatVersion":1'),
@@ -384,6 +386,82 @@ ordinaryLinuxTest('v2 paired export restores the saved schedule and original v1 
   } finally {
     rmSync(parent, { recursive: true, force: true })
   }
+})
+
+ordinaryLinuxTest('v3 paired restore keeps review, schedule and card and refuses invalid review archives without publishing', async () => {
+  const { openDataRoot } = require('../src/study-platform.cjs')
+  const { checkStudyDatabase, openStudyStore } = require('../src/study-store.cjs')
+  const { planSchedule } = require('../src/study-schedule.cjs')
+  const { newReview } = require('../src/study-review.cjs')
+  const parent = mkdtempSync(join(tmpdir(), 'abs-study-review-archive-'))
+  try {
+    const fixture = prepareMaintenanceRoot(parent, 'audiobookshelf')
+    const { scope } = fixture
+    const now = Date.UTC(2028, 1, 28)
+    const source = { time: 17.25, createdAt: now }
+    const { schedule } = planSchedule(
+      { startDate: '2028-02-28', endDate: '2028-03-01', minutesPerDay: 1, timeZone: 'UTC' },
+      { duration: 130 }, now
+    )
+    const handle = openDataRoot(fixture.root)
+    const store = openStudyStore(handle)
+    let card, review
+    try {
+      const [{ id }] = store.list(scope).cards
+      card = store.find(scope, id)
+      store.replaceSchedule(scope, schedule)
+      store.enqueueReview(scope, source, newReview('UTC', now))
+      review = store.advanceReview(scope, source, 'mastered', now)
+    } finally {
+      store.close()
+      handle.close()
+    }
+    expect(checkStudyDatabase(fixture.cards).version).toBe(3)
+    const before = rootFacts(fixture)
+    const tool = maintenanceProbe()
+    const destination = '.study-restore-review'
+    expect(await tool.run('export', fixture, 'review.tar.gz')).toBe(0)
+    expect(await tool.run('restore', fixture, 'review.tar.gz', destination)).toBe(0)
+    const recovered = openDataRoot(join(parent, destination))
+    const reopened = openStudyStore(recovered)
+    try {
+      expect(reopened.findReview(scope, source)).toEqual(review)
+      expect(reopened.find(scope, card.id)).toEqual(card)
+      expect(reopened.getSchedule(scope)).toEqual(schedule)
+    } finally { reopened.close(); recovered.close() }
+
+    for (const name of ['invalid-date', 'invalid-zone', 'review-overflow', 'review-version-mismatch']) {
+      const file = join(parent, name + '.sqlite')
+      writeFileSync(file, readFileSync(fixture.cards), { flag:'wx', mode:0o600 })
+      const db = new Database(file)
+      try {
+        if (name === 'invalid-date') db.run('UPDATE study_reviews SET next_review_date=?', '2027-02-29')
+        if (name === 'invalid-zone') db.run('UPDATE study_reviews SET time_zone=?', 'Bad/Zone')
+        if (name === 'review-overflow') {
+          db.run(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<200)
+            INSERT INTO study_reviews SELECT user_id,user_created_at_ms,item_id,item_created_at_ms,
+              bookmark_time,bookmark_created_at_ms+i,time_zone,stage,next_review_date FROM study_reviews CROSS JOIN n`)
+          expect(db.query('SELECT count(*) AS size FROM study_reviews').get().size).toBe(201)
+        }
+      } finally { db.close() }
+      const archive = name + '.tar.gz'
+      const archivePath = join(fixture.archiveDir, archive)
+      const shape = {
+        formatVersion:1, pairId:before.generation, canonicalRootSha256:sha(fixture.root), sourceAppVersion:'2.38.0',
+        main:member(readFileSync(fixture.primary),'2.38.0'),
+        study:member(readFileSync(file), name === 'review-version-mismatch' ? 2 : 3)
+      }
+      await writeArchiveFixture(archivePath, shape, fixture.primary, file)
+      const parentEntries = readdirSync(parent).sort()
+      const originalArchiveSha = sha(readFileSync(archivePath))
+      const failRoot = '.study-restore-' + name
+      expect(await tool.run('restore', fixture, archive, failRoot)).toBe(65)
+      expect(existsSync(join(parent, failRoot))).toBe(false)
+      expect(readdirSync(parent).sort()).toEqual(parentEntries)
+      expect(sha(readFileSync(archivePath))).toBe(originalArchiveSha)
+      expect(rootFacts(fixture)).toEqual(before)
+    }
+  } finally { rmSync(parent, { recursive:true, force:true }) }
 })
 
 ordinaryLinuxTest('paired restore rejects a malformed schedule, excess per-user schedules and a mismatched study version', async () => {

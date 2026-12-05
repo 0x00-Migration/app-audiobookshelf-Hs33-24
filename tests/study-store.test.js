@@ -178,6 +178,75 @@ describe.if(process.platform === 'linux')('Linux study storage', () => {
     })
   })
 
+  test('upgrades v1 and v2 review stores without altering card or schedule, preserves bookmark identity and rejects duplicate reviews', () => {
+    for (const startingVersion of [1, 2]) fixture(({ db, dbPath, app }) => {
+      const { newReview } = require('../src/study-review.cjs')
+      const card = db.create(scope, { question: 'v1 question', answer: 'answer', position: 13 })
+      const now = Date.UTC(2028, 1, 28)
+      const { schedule } = planner.planSchedule(
+        { startDate: '2028-02-28', endDate: '2028-02-29', minutesPerDay: 1, timeZone: 'UTC' },
+        { duration: 80 }, now
+      )
+      if (startingVersion === 2) db.replaceSchedule(scope, schedule)
+      const source = { time:17.123456789, createdAt:now }
+      const initial = newReview('UTC', now)
+      expect(db.listReviews(scope)).toEqual([])
+      expect(db.findReview(scope, source)).toBeNull()
+      expect(db.advanceReview(scope, source, 'mastered', now)).toBeNull()
+      expect(store.checkStudyDatabase(dbPath).version).toBe(startingVersion)
+      expect(db.enqueueReview(scope, source, initial)).toEqual(initial)
+      expect(store.checkStudyDatabase(dbPath).version).toBe(3)
+      const staged = db.advanceReview(scope, source, 'mastered', now)
+      expect(staged).toEqual({ ...initial, stage:1, nextReviewDate:'2028-02-29' })
+      expect(db.enqueueReview(scope, source, newReview('Asia/Shanghai', now))).toEqual(staged)
+      expect(() => db.advanceReview(scope, source, 'mastered', now)).toThrow('REVIEW_NOT_DUE')
+      expect(() => db.advanceReview(scope, source, 'relisten', now)).toThrow('REVIEW_NOT_DUE')
+      expect(db.findReview({ ...scope, userCreatedAt: scope.userCreatedAt + 1 }, source)).toBeNull()
+      expect(db.findReview({ ...scope, itemCreatedAt: scope.itemCreatedAt + 1 }, source)).toBeNull()
+      expect(db.findReview(scope, { ...source, time:17.12345679 })).toBeNull()
+      expect(db.findReview(scope, { ...source, createdAt: now + 1 })).toBeNull()
+      expect(db.enqueueReview(scope, { ...source, createdAt: now + 1 }, initial)).toEqual(initial)
+      expect(db.listReviews(scope)).toHaveLength(2)
+      expect(db.find(scope, card.id)).toEqual(card)
+      expect(db.getSchedule(scope)).toEqual(startingVersion === 2 ? schedule : null)
+      db.replaceSchedule(scope, schedule)
+      expect(store.checkStudyDatabase(dbPath).version).toBe(3)
+      expect(db.findReview(scope, source)).toEqual(staged)
+      db.close()
+
+      const next = platform.openDataRoot(app)
+      const reopened = store.openStudyStore(next)
+      try {
+        expect(reopened.findReview(scope, source)).toEqual(staged)
+        expect(reopened.getSchedule(scope)).toEqual(schedule)
+      } finally {
+        reopened.close()
+        next.close()
+      }
+    })
+  })
+
+  test('real review item quota retains history and permits duplicate enrollment', () => {
+    fixture(({ db, dbPath }) => {
+      const { newReview } = require('../src/study-review.cjs')
+      const now = Date.UTC(2028, 1, 28)
+      const source = { time:17.25, createdAt:now }
+      const initial = newReview('UTC', now)
+      db.enqueueReview(scope, source, initial)
+      const seed = new Database(dbPath)
+      try {
+        seed.run(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<199)
+          INSERT INTO study_reviews SELECT user_id,user_created_at_ms,item_id,item_created_at_ms,
+            bookmark_time,bookmark_created_at_ms+i,time_zone,stage,next_review_date FROM study_reviews CROSS JOIN n`)
+        expect(seed.query('SELECT count(*) AS size FROM study_reviews').get().size).toBe(200)
+      } finally { seed.close() }
+      expect(db.enqueueReview(scope, source, newReview('Asia/Shanghai', now))).toEqual(initial)
+      expect(() => db.enqueueReview(scope, { ...source, time:50 }, initial)).toThrow('REVIEW_LIMIT')
+      expect(db.listReviews(scope)).toHaveLength(200)
+      expect(store.checkStudyDatabase(dbPath).version).toBe(3)
+    })
+  })
+
   test('uses stable bounded cursor and refuses invalid request scopes', () => {
     fixture(({ db }) => {
       const list = [1, 2, 3].map((n) => db.create(scope, { question: String(n), answer: 'A', position: n }).id).sort()

@@ -14,6 +14,8 @@ const errorStatuses = new Map([
   ['POSITION_UNAVAILABLE', 409],
   ['CARD_LIMIT', 409],
   ['SCHEDULE_LIMIT', 409],
+  ['REVIEW_LIMIT', 409],
+  ['REVIEW_NOT_DUE', 409],
   ['STUDY_BUSY', 503],
   ['STUDY_UNAVAILABLE', 503]
 ])
@@ -119,7 +121,7 @@ function withStudyBook(database, { authenticatedId, id }, readProgress, work) {
     // snapshot. The study operation below is synchronous.
     const scope = toScope(user, item)
     if (!global.DopameStudyStore) fail('STUDY_UNAVAILABLE')
-    return work({ item, scope, progress, store: global.DopameStudyStore })
+    return work({ item, user, scope, progress, store: global.DopameStudyStore })
   })
 }
 

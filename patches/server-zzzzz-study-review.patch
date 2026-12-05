@@ -1,0 +1,32 @@
+diff --git a/server/Server.js b/server/Server.js
+index 0a82ee0..9467c53 100644
+--- a/server/Server.js
++++ b/server/Server.js
+@@ -304,6 +304,7 @@ class Server {
+     const { prepareRequest: prepareStudyCardRequest } = require('./study-card-routes.cjs')
+     router.use('/api/items/:id/study-cards', prepareStudyCardRequest)
+     router.use('/api/items/:id/study-schedule', prepareStudyCardRequest)
++    router.use('/api/items/:id/study-review', prepareStudyCardRequest)
+     router.use(express.urlencoded({ extended: true, limit: '5mb' }))
+ 
+     // Skip JSON parsing for internal-api routes
+diff --git a/server/routers/ApiRouter.js b/server/routers/ApiRouter.js
+index e9532f9..eaaa937 100644
+--- a/server/routers/ApiRouter.js
++++ b/server/routers/ApiRouter.js
+@@ -7,6 +7,7 @@ const Database = require('../Database')
+ const SocketAuthority = require('../SocketAuthority')
+ const registerStudyCardRoutes = require('../study-card-routes.cjs')
+ const registerStudyScheduleRoutes = require('../study-schedule-routes.cjs')
++const registerStudyReviewRoutes = require('../study-review-routes.cjs')
+ 
+ const fs = require('../libs/fsExtra')
+ const date = require('../libs/dateAndTime')
+@@ -67,6 +68,7 @@ class ApiRouter {
+   init() {
+     registerStudyCardRoutes(this.router, Database)
+     registerStudyScheduleRoutes(this.router, Database)
++    registerStudyReviewRoutes(this.router, Database)
+ 
+     //
+     // Library Routes

@@ -58,7 +58,9 @@ try {
     cp(join(project, 'src', 'playback-lease.cjs'), join(staging, 'server', 'playback-lease.cjs')),
     cp(join(project, 'src', 'study-card-routes.cjs'), join(staging, 'server', 'study-card-routes.cjs')),
     cp(join(project, 'src', 'study-schedule.cjs'), join(staging, 'server', 'study-schedule.cjs')),
-    cp(join(project, 'src', 'study-schedule-routes.cjs'), join(staging, 'server', 'study-schedule-routes.cjs'))
+    cp(join(project, 'src', 'study-schedule-routes.cjs'), join(staging, 'server', 'study-schedule-routes.cjs')),
+    cp(join(project, 'src', 'study-review.cjs'), join(staging, 'server', 'study-review.cjs')),
+    cp(join(project, 'src', 'study-review-routes.cjs'), join(staging, 'server', 'study-review-routes.cjs'))
   ])
   for (const name of (await readdir(patches)).filter((name) => /^server-.*\.patch$/.test(name)).sort()) {
     const result = Bun.spawnSync(['patch', '-p1', '--batch', '--forward', '--fuzz=0'], {

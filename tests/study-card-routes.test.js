@@ -7,6 +7,8 @@ import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import registerStudyCardRoutes from '../src/study-card-routes.cjs'
 import registerStudyScheduleRoutes from '../src/study-schedule-routes.cjs'
+import registerStudyReviewRoutes from '../src/study-review-routes.cjs'
+import reviewLogic from '../src/study-review.cjs'
 
 const bookPath = '/items/:id/study-cards'
 const cardPath = bookPath + '/:cardId'
@@ -394,6 +396,162 @@ test('Express schedule requests enforce JSON, current authorization, account iso
     quota = true
     expect(await send({ method: 'POST', body })).toEqual(error(409, 'SCHEDULE_LIMIT'))
     expect(await send()).toEqual(first)
+  } finally {
+    if (server.listening) await new Promise((resolve) => server.close(resolve))
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('Express review checks current bookmark identity, account scope, malformed bodies, playback targets and due state', async () => {
+  const f = fixture()
+  const router = express.Router()
+  const app = express()
+  const base = '/api/items/book-1/study-review'
+  const mark = { libraryItemId: f.item.id, time: 17.125, createdAt: 1796428800010, title: 'Original title' }
+  f.user.bookmarks = [mark, { ...mark, libraryItemId: 'another-book' }]
+  const member = { ...f.user, id: 'member-2', bookmarks: [{ ...mark }] }
+  const originalFind = f.database.userModel.findByPk
+  f.database.userModel.findByPk = (id, options) => id === member.id ? Promise.resolve(member) : originalFind(id, options)
+
+  const data = new Map()
+  const rowsFor = (scope) => data.get(JSON.stringify(scope)) ?? new Map()
+  const sourceKey = ({ time, createdAt }) => time + ':' + createdAt
+  let full = false
+  f.store.listReviews = (scope) => Array.from(rowsFor(scope).values())
+  f.store.findReview = (scope, source) => rowsFor(scope).get(sourceKey(source)) ?? null
+  f.store.enqueueReview = (scope, source, initial) => {
+    const rows = rowsFor(scope)
+    const old = rows.get(sourceKey(source))
+    if (old) return record(old)
+    if (full) throw Object.assign(new Error('private-review-fixture'), { code: 'REVIEW_LIMIT' })
+    rows.set(sourceKey(source), { ...source, ...initial })
+    data.set(JSON.stringify(scope), rows)
+    return initial
+  }
+  const record = ({ stage, nextReviewDate, timeZone }) => ({ stage, nextReviewDate, timeZone })
+  f.store.advanceReview = (scope, source, action, now) => {
+    const rows = rowsFor(scope)
+    const prior = rows.get(sourceKey(source))
+    if (!prior) return null
+    const next = reviewLogic.advanceReview(record(prior), action, now)
+    if (!next) throw Object.assign(new Error('private-review-fixture'), { code: 'REVIEW_NOT_DUE' })
+    rows.set(sourceKey(source), { ...source, ...next })
+    return next
+  }
+  let authCalls = 0
+  app.use('/api/items/:id/study-review', registerStudyCardRoutes.prepareRequest)
+  app.use(express.urlencoded({ extended: true, limit: '5mb' }))
+  app.use(express.json({ limit: '10mb' }))
+  app.use('/api', (req, res, next) => {
+    authCalls++
+    const id = req.get('x-study-fixture-user')
+    if (id) req.user = { id }
+    next()
+  }, router)
+  registerStudyReviewRoutes(router, f.database)
+
+  const directory = mkdtempSync(join(tmpdir(), 'abs-review-http-'))
+  const socketPath = join(directory, 'http')
+  const server = createServer(app)
+  const send = ({ method = 'GET', user = f.user.id, body, type = 'application/json', encoding, query = '' } = {}) =>
+    new Promise((resolve, reject) => {
+      const headers = {}
+      if (user) headers['x-study-fixture-user'] = user
+      if (body !== undefined) {
+        headers['Content-Type'] = type
+        headers['Content-Length'] = Buffer.byteLength(body)
+      }
+      if (encoding) headers['Content-Encoding'] = encoding
+      const req = request({ socketPath, method, path: base + query, headers }, (res) => {
+        const chunks = []
+        res.on('data', (chunk) => chunks.push(chunk))
+        res.once('error', reject)
+        res.once('end', () => {
+          try {
+            expect(res.headers['cache-control']).toBe('no-store')
+            expect(res.headers['content-type']).toMatch(/^application\/json\b/)
+            resolve({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) })
+          } catch (error) { reject(error) }
+        })
+      })
+      req.setTimeout(3000, () => req.destroy(new Error('Study review request timed out')))
+      req.once('error', reject)
+      req.end(body)
+    })
+  const bad = (status, code) => ({ status, body: { error: { code } } })
+  const input = (action, additional = {}) => ({
+    action, time: mark.time, createdAt: mark.createdAt, ...(action === 'enqueue' ? { timeZone: 'UTC' } : {}), ...additional
+  })
+  const post = (action, additional, options = {}) => send({ method: 'POST', body: JSON.stringify(input(action, additional)), ...options })
+
+  try {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(socketPath, resolve)
+    })
+    const valid = JSON.stringify(input('enqueue'))
+    for (const invalid of [
+      { body: '{"action":"private-fixture-text",', type: 'application/json' },
+      { body: JSON.stringify({ extra: 'private-fixture-text'.repeat(2000) }), type: 'application/json' },
+      { body: valid, type: 'text/plain' },
+      { body: gzipSync(valid), encoding: 'gzip' }
+    ]) expect(await send({ method: 'POST', ...invalid })).toEqual(bad(400, 'INVALID_INPUT'))
+    expect(authCalls).toBe(0)
+    expect(f.fetched).toEqual([])
+    expect(await send({ user: null })).toEqual(bad(401, 'UNAUTHENTICATED'))
+    expect(await post('enqueue', {}, { user: null })).toEqual(bad(401, 'UNAUTHENTICATED'))
+    for (const query of ['?unexpected=1', '?offset=-1', '?offset[]=1', '?offset=10000000']) {
+      expect(await send({ query })).toEqual(bad(400, 'INVALID_INPUT'))
+    }
+    expect(await post('enqueue', {}, { query: '?offset=0' })).toEqual(bad(400, 'INVALID_INPUT'))
+    expect(await post('enqueue', { timeZone: '+08:00' })).toEqual(bad(400, 'INVALID_INPUT'))
+    expect(await post('enqueue', { userId: member.id })).toEqual(bad(400, 'INVALID_INPUT'))
+    expect(await post('enqueue', { time: '17.125' })).toEqual(bad(400, 'INVALID_INPUT'))
+    expect(await post('enqueue', { time:17.126 })).toEqual(bad(404, 'NOT_FOUND'))
+    expect(await post('position')).toEqual(bad(404, 'NOT_FOUND'))
+    expect(await send()).toEqual({ status: 200, body: { timeZone:null, bookmarks:[
+      { time:mark.time, createdAt:mark.createdAt, title:mark.title, review:null }
+    ], nextOffset:null } })
+    expect(await post('enqueue')).toMatchObject({ status:200, body:{ review:{ stage:0, isDue:true, timeZone:'UTC' } } })
+    expect(await post('position')).toEqual({ status:200, body:{position:mark.time} })
+    expect(await post('relisten')).toMatchObject({ body:{ review:{ stage:0, isDue:true } } })
+    const mastered = await post('mastered')
+    expect(mastered).toMatchObject({ status:200, body:{ review:{ stage:1, isDue:false } } })
+    expect(await post('mastered')).toEqual(bad(409, 'REVIEW_NOT_DUE'))
+    expect(await post('relisten')).toEqual(bad(409, 'REVIEW_NOT_DUE'))
+    expect(await post('enqueue', {timeZone:'Asia/Shanghai'})).toEqual(mastered)
+
+    mark.title = '<img src=x onerror=alert(1)>'
+    expect((await send()).body.bookmarks[0]).toMatchObject({ title:mark.title, review:mastered.body.review })
+    expect((await send({ user:member.id })).body.bookmarks[0].review).toBeNull()
+    expect(await post('position', {}, { user:member.id })).toEqual(bad(404, 'NOT_FOUND'))
+    member.type = 'historic-invalid-role'
+    expect(await send({ user:member.id })).toEqual(bad(403, 'FORBIDDEN'))
+    member.type = 'user'
+    member.canAccess = false
+    expect(await post('enqueue', {}, { user:member.id })).toEqual(bad(404, 'NOT_FOUND'))
+    f.media.hasAudioTracks = false
+    expect(await post('position')).toEqual(bad(409, 'POSITION_UNAVAILABLE'))
+    f.media.hasAudioTracks = true
+
+    f.user.bookmarks.shift()
+    expect((await send()).body.bookmarks).toEqual([])
+    expect(await post('position')).toEqual(bad(404, 'NOT_FOUND'))
+    const recreated = { ...mark, createdAt:mark.createdAt+1, title:'Recreated' }
+    f.user.bookmarks.push(recreated)
+    expect((await send()).body.bookmarks[0].review).toBeNull()
+    full = true
+    expect(await post('enqueue', { createdAt:recreated.createdAt })).toEqual(bad(409, 'REVIEW_LIMIT'))
+    full = false
+    expect(await post('enqueue', { createdAt:recreated.createdAt })).toMatchObject({ body:{review:{stage:0,isDue:true}} })
+    for (let i=1;i<=51;i++) f.user.bookmarks.push({ ...recreated, time:i/4 })
+    const first = (await send()).body
+    expect(first.bookmarks).toHaveLength(50)
+    expect(first.bookmarks[0]).toMatchObject({ createdAt:recreated.createdAt, review:{isDue:true} })
+    expect(first.nextOffset).toBe(50)
+    expect((await send({ query:'?offset=50' })).body).toMatchObject({ nextOffset:null, bookmarks:[{},{}] })
+    expect(Array.from(data.values())[0].size).toBe(2)
+    expect(f.fetched).not.toContain('progress')
   } finally {
     if (server.listening) await new Promise((resolve) => server.close(resolve))
     rmSync(directory, { recursive: true, force: true })
