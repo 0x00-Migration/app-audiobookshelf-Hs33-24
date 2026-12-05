@@ -58,6 +58,14 @@ const schedule = `CREATE TABLE study_schedules (
 ) WITHOUT ROWID, STRICT`
 const SCHEDULE_ENTRIES = [...SCHEMA_ENTRIES, ['study_schedules', 'table', 'study_schedules', schedule]]
 
+// Keep a bounded public error code for live calls while letting offline
+// restore distinguish an invalid payload from filesystem/runtime failures.
+class InvalidStudyData extends StudyError {
+  constructor() {
+    super('STUDY_UNAVAILABLE')
+  }
+}
+
 function unavailable() {
   return new StudyError('STUDY_UNAVAILABLE')
 }
@@ -72,6 +80,7 @@ function wrapStore(work) {
   } catch (error) {
     if (error instanceof StudyError) throw error
     if (/^SQLITE_(?:BUSY|LOCKED)(?:_|$)/.test(error?.code ?? '')) throw new StudyError('STUDY_BUSY')
+    if (/^SQLITE_(?:CORRUPT|NOTADB)(?:_|$)/.test(error?.code ?? '')) throw new InvalidStudyData()
     throw unavailable()
   }
 }
@@ -102,50 +111,50 @@ function passMeta(db, expectedGeneration) {
   const { user_version: version } = db.query('PRAGMA user_version').get()
   if (![BASE_VERSION, SCHEDULE_VERSION].includes(version) ||
       db.query('PRAGMA page_size').get().page_size !== PAGE_SIZE ||
-      db.query('PRAGMA page_count').get().page_count > PAGE_LIMIT) throw unavailable()
+      db.query('PRAGMA page_count').get().page_count > PAGE_LIMIT) throw new InvalidStudyData()
 
   const schema = version === BASE_VERSION ? SCHEMA_ENTRIES : SCHEDULE_ENTRIES
   const rows = db.query('SELECT name,type,tbl_name,sql FROM sqlite_schema ORDER BY name COLLATE BINARY LIMIT 5').all()
   if (rows.length !== schema.length ||
       rows.some((row, n) => [row.name, row.type, row.tbl_name, row.sql].some((value, col) => value !== schema[n][col]))) {
-    throw unavailable()
+    throw new InvalidStudyData()
   }
   const metadata = db.query('SELECT singleton,generation,paired_at_ms FROM study_meta LIMIT 2').all()
-  if (metadata.length !== 1) throw unavailable()
+  if (metadata.length !== 1) throw new InvalidStudyData()
   const { singleton, generation, paired_at_ms: pairedAt } = metadata[0]
-  if (singleton !== 1 || !(generation instanceof Uint8Array) || generation.byteLength !== 16 || !epoch(pairedAt)) throw unavailable()
+  if (singleton !== 1 || !(generation instanceof Uint8Array) || generation.byteLength !== 16 || !epoch(pairedAt)) throw new InvalidStudyData()
   const hex = Buffer.from(generation).toString('hex')
-  if (expectedGeneration !== undefined && expectedGeneration !== hex) throw unavailable()
+  if (expectedGeneration !== undefined && expectedGeneration !== hex) throw new InvalidStudyData()
   return { generation: hex, version }
 }
 
 function decodeSchedule(json) {
-  if (typeof json !== 'string' || Buffer.byteLength(json) > SCHEDULE_BYTES) throw unavailable()
+  if (typeof json !== 'string' || Buffer.byteLength(json) > SCHEDULE_BYTES) throw new InvalidStudyData()
   let value
-  try { value = JSON.parse(json) } catch { throw unavailable() }
-  if (!validSchedule(value)) throw unavailable()
+  try { value = JSON.parse(json) } catch { throw new InvalidStudyData() }
+  if (!validSchedule(value)) throw new InvalidStudyData()
   return value
 }
 
 function checkScheduleRows(db) {
   const total = db.query('SELECT count(*) AS size FROM study_schedules').get().size
   if (total > TOTAL || db.query('SELECT 1 FROM study_schedules GROUP BY user_id HAVING count(*) > ? LIMIT 1').get(PER_USER) ||
-      db.query('SELECT 1 FROM study_schedules WHERE length(CAST(plan AS BLOB)) > ? LIMIT 1').get(SCHEDULE_BYTES)) throw unavailable()
+      db.query('SELECT 1 FROM study_schedules WHERE length(CAST(plan AS BLOB)) > ? LIMIT 1').get(SCHEDULE_BYTES)) throw new InvalidStudyData()
   for (const row of db.query('SELECT user_id,user_created_at_ms,item_id,item_created_at_ms,plan FROM study_schedules').iterate()) {
-    if (!ID.test(row.user_id) || !ID.test(row.item_id) || !epoch(row.user_created_at_ms) || !epoch(row.item_created_at_ms)) throw unavailable()
+    if (!ID.test(row.user_id) || !ID.test(row.item_id) || !epoch(row.user_created_at_ms) || !epoch(row.item_created_at_ms)) throw new InvalidStudyData()
     decodeSchedule(row.plan)
   }
 }
 
 function checkRestoredRows(db, version) {
   const integrity = db.query('PRAGMA integrity_check(1)').get()
-  if (integrity?.integrity_check !== 'ok') throw unavailable()
+  if (integrity?.integrity_check !== 'ok') throw new InvalidStudyData()
   const total = db.query('SELECT count(*) AS size FROM study_cards').get().size
   if (total > TOTAL ||
       db.query('SELECT 1 FROM study_cards GROUP BY user_id HAVING count(*) > ? LIMIT 1').get(PER_USER) ||
       db.query('SELECT 1 FROM study_cards GROUP BY user_id,item_id HAVING count(*) > ? LIMIT 1').get(PER_ITEM) ||
       db.query('SELECT 1 FROM study_cards WHERE length(CAST(question AS BLOB)) > 2000 OR length(CAST(answer AS BLOB)) > 8000 LIMIT 1').get()) {
-    throw unavailable()
+    throw new InvalidStudyData()
   }
   // Historical users/items may have been deleted. A safe archive preserves
   // those rows; the live scope identities alone decide which cards are visible.
@@ -154,8 +163,8 @@ function checkRestoredRows(db, version) {
       if (!CARD_ID.test(row.id) || !ID.test(row.user_id) || !ID.test(row.item_id) ||
           !epoch(row.user_created_at_ms) || !epoch(row.item_created_at_ms) || !epoch(row.created_at_ms) ||
           !isPosition(row.position) || text(row.question, 500, 2000) !== row.question ||
-          text(row.answer, 2000, 8000) !== row.answer) throw unavailable()
-    } catch { throw unavailable() }
+          text(row.answer, 2000, 8000) !== row.answer) throw new InvalidStudyData()
+    } catch { throw new InvalidStudyData() }
   }
   if (version === SCHEDULE_VERSION) checkScheduleRows(db)
 }
@@ -382,4 +391,4 @@ function openStudyStore(handle) {
   }
 }
 
-module.exports = { openStudyStore, checkStudyDatabase, initializeStudySchema, inspectStudyDatabase }
+module.exports = { openStudyStore, checkStudyDatabase, initializeStudySchema, inspectStudyDatabase, InvalidStudyData }

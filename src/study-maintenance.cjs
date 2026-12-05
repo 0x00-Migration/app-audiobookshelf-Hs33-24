@@ -3,6 +3,7 @@ const { dirname, isAbsolute, join, normalize } = require('node:path')
 const { createHash } = require('node:crypto')
 const { openDatabaseFile, snapshotDatabase } = require('./sqlite-compat.cjs')
 const { ArchiveDataError, LIMITS, COMPRESSED_LIMIT, readArchive, writeArchive } = require('./study-archive.cjs')
+const { InvalidStudyData } = require('./study-store.cjs')
 
 const MAIN_NAME = 'absdatabase.sqlite'
 const STUDY_NAME = 'study.sqlite'
@@ -360,8 +361,13 @@ async function restorePair(args, root, platform, checkStudyDatabase, inspectMain
           } finally {
             currentSource?.close()
           }
-          const check = checkStudyDatabase(cards, { expectedGeneration: manifest.pairId })
-          data(check.generation === manifest.pairId && check.version === manifest.study.schemaVersion)
+          try {
+            const check = checkStudyDatabase(cards, { expectedGeneration: manifest.pairId })
+            data(check.generation === manifest.pairId && check.version === manifest.study.schemaVersion)
+          } catch (error) {
+            if (error instanceof InvalidStudyData) throw new ArchiveDataError()
+            throw error
+          }
           // Legal orphan cards are preserved. No cross-file query is made;
           // runtime enumeration still requires a current identity and book.
           for (const name of [MAIN_NAME, STUDY_NAME]) {

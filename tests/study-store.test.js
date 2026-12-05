@@ -29,7 +29,7 @@ test('private study schema validates its generation and accepts a historic orpha
 test('archive schema rejects extra SQLite views and unsupported future versions', () => {
   withMemory((db) => {
     db.exec('CREATE VIEW bad_view AS SELECT answer FROM study_cards')
-    expect(() => store.inspectStudyDatabase(db, { checkRows: true })).toThrow('STUDY_UNAVAILABLE')
+    expect(() => store.inspectStudyDatabase(db, { checkRows: true })).toThrow(store.InvalidStudyData)
     db.exec('DROP VIEW bad_view; PRAGMA user_version=71;')
     expect(() => store.inspectStudyDatabase(db)).toThrow('STUDY_UNAVAILABLE')
     expect(db.query('PRAGMA user_version').get().user_version).toBe(71)
@@ -138,7 +138,13 @@ describe.if(process.platform === 'linux')('Linux study storage', () => {
       const brokenHandle = platform.openDataRoot(app)
       const broken = store.openStudyStore(brokenHandle)
       try {
-        expect(() => broken.getSchedule(scope)).toThrow('STUDY_UNAVAILABLE')
+        try {
+          broken.getSchedule(scope)
+          throw new Error('Expected malformed schedule rejection')
+        } catch (error) {
+          expect(error).toBeInstanceOf(store.InvalidStudyData)
+          expect(error.code).toBe('STUDY_UNAVAILABLE')
+        }
         expect(broken.find(scope, card.id)).toEqual(card)
         expect(() => version()).toThrow('STUDY_UNAVAILABLE')
       } finally {
