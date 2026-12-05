@@ -282,7 +282,7 @@ function prepareMaintenanceRoot(parent, name, { pair = true } = {}) {
       handle.close()
     }
   }
-  return { root, primary, cards, library, archiveDir: join(root, 'backups', 'study') }
+  return { root, primary, cards, library, scope, archiveDir: join(root, 'backups', 'study') }
 }
 
 function maintenanceProbe() {
@@ -334,6 +334,57 @@ async function writeArchiveFixture(path, shape, primary, cards) {
     for (const fd of input) closeSync(fd)
   }
 }
+
+ordinaryLinuxTest('v2 paired export restores the saved schedule and original v1 card into a usable sibling root', async () => {
+  const { openDataRoot } = require('../src/study-platform.cjs')
+  const { checkStudyDatabase, openStudyStore } = require('../src/study-store.cjs')
+  const { planSchedule } = require('../src/study-schedule.cjs')
+  const parent = mkdtempSync(join(tmpdir(), 'abs-study-schedule-restore-'))
+  try {
+    const source = prepareMaintenanceRoot(parent, 'audiobookshelf')
+    const { scope } = source
+    expect(checkStudyDatabase(source.cards).version).toBe(1)
+    const { schedule } = planSchedule(
+      { startDate: '2028-02-28', endDate: '2028-03-01', minutesPerDay: 1, timeZone: 'UTC' },
+      { duration: 130, progress: { currentTime: 15 } }, Date.UTC(2028, 1, 28)
+    )
+    const handle = openDataRoot(source.root)
+    const study = openStudyStore(handle)
+    let card
+    try {
+      const [{ id }] = study.list(scope).cards
+      card = study.find(scope, id)
+      study.replaceSchedule(scope, schedule)
+    } finally {
+      study.close()
+      handle.close()
+    }
+    expect(checkStudyDatabase(source.cards).version).toBe(2)
+    const original = rootFacts(source)
+    const tool = maintenanceProbe()
+    const archive = 'schedule.tar.gz'
+    const destination = '.study-restore-schedule'
+    expect(await tool.run('export', source, archive)).toBe(0)
+    expect(await tool.run('restore', source, archive, destination)).toBe(0)
+    expect(rootFacts(source)).toEqual(original)
+
+    const restored = join(parent, destination)
+    expect(checkStudyDatabase(join(restored, 'config', 'study.sqlite'), { expectedGeneration: original.generation }).version).toBe(2)
+    expect(sha(readFileSync(join(restored, 'library', 'fixture.mp3')))).toBe(original.media)
+    const reopened = openDataRoot(restored)
+    const recovered = openStudyStore(reopened)
+    try {
+      expect(recovered.getSchedule(scope)).toEqual(schedule)
+      expect(recovered.find(scope, card.id)).toEqual(card)
+      expect(recovered.getSchedule({ ...scope, userCreatedAt: 500 })).toBeNull()
+    } finally {
+      recovered.close()
+      reopened.close()
+    }
+  } finally {
+    rmSync(parent, { recursive: true, force: true })
+  }
+})
 
 ordinaryLinuxTest('offline restore rejects paired archives with an additional primary SQLite trigger or view', async () => {
   const parent = mkdtempSync(join(tmpdir(), 'abs-study-reject-schema-'))

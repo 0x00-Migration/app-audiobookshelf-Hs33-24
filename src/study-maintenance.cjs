@@ -191,7 +191,7 @@ function openArchive(dir, name) {
 function snapshotStudy(path, destination, expectedGeneration, checkStudyDatabase) {
   try {
     const live = checkStudyDatabase(path, { expectedGeneration })
-    data(live.generation === expectedGeneration && live.version === 1)
+    data(live.generation === expectedGeneration)
     snapshotDatabase(path, destination)
     const snapshot = checkStudyDatabase(destination, { expectedGeneration })
     data(snapshot.generation === live.generation && snapshot.version === live.version)
