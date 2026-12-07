@@ -137,6 +137,10 @@ async function verifyDist(dist, parse, pdfWorker, bootstrap) {
         ['async', 'defer', 'type'].some((attribute) => entry.hasAttribute(attribute))) {
       throw new Error(`Audiobookshelf ${relativePath} must load its action bootstrap in a blocking head script`)
     }
+    const referrer = html.querySelector('head meta[name="referrer"]')
+    if (referrer?.getAttribute('content') !== 'no-referrer') {
+      throw new Error(`Audiobookshelf ${relativePath} must set its referrer policy for a packaged entry`)
+    }
   }
   const scripts = page.querySelectorAll('script[src]').slice(1).map((script) => script.getAttribute('src'))
   const styles = page.querySelectorAll('link[rel=stylesheet]').map((link) => link.getAttribute('href'))

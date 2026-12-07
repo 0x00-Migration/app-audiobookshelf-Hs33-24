@@ -7,7 +7,7 @@
   "framework": "none",
   "public": ".dopame-build/client",
   "backend": { "entry": "server.js", "port": 3000 },
-  "entry": "/",
+  "entry": ".dopame-build/client/index.html",
   "multiple": false,
   "capabilities": {},
   "actions": [
