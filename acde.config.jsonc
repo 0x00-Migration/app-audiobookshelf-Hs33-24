@@ -9,5 +9,142 @@
   "backend": { "entry": "server.js", "port": 3000 },
   "entry": "/",
   "multiple": false,
-  "capabilities": {}
+  "capabilities": {},
+  "actions": [
+    {
+      "name": "find_books",
+      "description": "Find audiobooks visible to the signed-in user. If multiple books match, present candidates and ask which one to use.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {"type": "string", "minLength": 1, "maxLength": 120},
+          "libraryName": {"type": "string", "minLength": 1, "maxLength": 120}
+        },
+        "required": ["query"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "books": {
+            "type": "array",
+            "minItems": 0,
+            "maxItems": 20,
+            "items": {
+              "type": "object",
+              "properties": {
+                "libraryId": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]{1,64}$"},
+                "libraryName": {"type": "string", "minLength": 1, "maxLength": 120},
+                "itemId": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]{1,64}$"},
+                "title": {"type": "string", "minLength": 1, "maxLength": 160},
+                "authors": {
+                  "type": "array",
+                  "minItems": 0,
+                  "maxItems": 20,
+                  "items": {"type": "string", "minLength": 1, "maxLength": 100}
+                }
+              },
+              "required": ["libraryId", "libraryName", "itemId", "title", "authors"],
+              "additionalProperties": false
+            }
+          },
+          "truncated": {"type": "boolean"}
+        },
+        "required": ["books", "truncated"],
+        "additionalProperties": false
+      },
+      "annotations": {"readOnly": true, "toolRisk": "readOnly"}
+    },
+    {
+      "name": "resume_book",
+      "description": "Resume the selected audiobook from its saved position and return the confirmed playback time in seconds.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {"itemId": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]{1,64}$"}},
+        "required": ["itemId"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "itemId": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]{1,64}$"},
+          "currentTime": {"type": "number", "minimum": 0}
+        },
+        "required": ["itemId", "currentTime"],
+        "additionalProperties": false
+      },
+      "annotations": {"toolRisk": "risky"}
+    },
+    {
+      "name": "update_book_metadata",
+      "description": "Replace the selected audiobook's title and authors. Return the confirmed values after saving.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "itemId": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]{1,64}$"},
+          "title": {"type": "string", "minLength": 1, "maxLength": 160},
+          "authors": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 20,
+            "items": {"type": "string", "minLength": 1, "maxLength": 100}
+          }
+        },
+        "required": ["itemId", "title", "authors"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "itemId": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]{1,64}$"},
+          "title": {"type": "string", "minLength": 1, "maxLength": 160},
+          "authors": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 20,
+            "items": {"type": "string", "minLength": 1, "maxLength": 100}
+          }
+        },
+        "required": ["itemId", "title", "authors"],
+        "additionalProperties": false
+      },
+      "annotations": {"destructive": true, "toolRisk": "destructive"}
+    },
+    {
+      "name": "create_collection_with_books",
+      "description": "Create a collection with the selected audiobooks from one library and return the confirmed collection and its members.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "libraryId": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]{1,64}$"},
+          "name": {"type": "string", "minLength": 1, "maxLength": 160},
+          "itemIds": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 50,
+            "items": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]{1,64}$"}
+          }
+        },
+        "required": ["libraryId", "name", "itemIds"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "collectionId": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]{1,64}$"},
+          "libraryId": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]{1,64}$"},
+          "name": {"type": "string", "minLength": 1, "maxLength": 160},
+          "itemIds": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 50,
+            "items": {"type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]{1,64}$"}
+          }
+        },
+        "required": ["collectionId", "libraryId", "name", "itemIds"],
+        "additionalProperties": false
+      },
+      "annotations": {"toolRisk": "risky"}
+    }
+  ]
 }
