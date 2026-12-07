@@ -118,11 +118,14 @@
        }
 --- a/pages/login.vue
 +++ b/pages/login.vue
-@@ -10,6 +10,9 @@
+@@ -7,10 +7,13 @@
+       </div>
+     </div>
+-
++
      <div class="relative z-10 w-full flex h-full items-center justify-center">
--      <div v-if="criticalError" class="w-full max-w-md rounded-sm border border-error/25 bg-error/10 p-4">
+       <div v-if="criticalError" class="w-full max-w-md rounded-sm border border-error/25 bg-error/10 p-4">
 -        <p class="text-center text-lg font-semibold">{{ criticalError === 'starting' ? 'The server is still starting. Reopen the app to retry.' : $strings.MessageServerCouldNotBeReached }}</p>
-+      <div v-if="criticalError" class="w-full max-w-md rounded-sm border border-error/25 bg-error/10 p-4">
 +        <p role="alert" class="text-center text-lg font-semibold">{{ criticalError === 'starting' ? 'The server is still starting.' : $strings.MessageServerCouldNotBeReached }}</p>
 +        <div class="mt-3 flex justify-center">
 +          <ui-btn type="button" :disabled="processing" color="bg-primary" @click="restoreSavedSession()">{{ processing ? 'Checking...' : 'Retry' }}</ui-btn>
@@ -130,30 +133,48 @@
        </div>
        <div v-else-if="showInitScreen" class="w-full max-w-lg px-4 md:px-8 pb-8 pt-4">
          <p class="text-3xl text-white text-center mb-4">Initial Server Setup</p>
-@@ -225,6 +228,20 @@
+         <div class="w-full h-px bg-white/10 my-4" />
+@@ -221,15 +224,32 @@
+       } else if (authRes) {
+         this.setUser(authRes)
+       }
+       this.processing = false
      },
 +    async restoreSavedSession(accessToken) {
 +      if (this.processing) return
++      this.processing = true
 +      const settle = this.$chiefReadiness?.beginLogin()
 +      this.settleChiefLogin = settle
-+      let outcome = 'failed'
 +      try {
-+        if (accessToken) localStorage.setItem('token', accessToken)
-+        outcome = await this.checkAuth()
-+        if (outcome !== 'failed') this.criticalError = null
-+        if (outcome === 'anonymous') this.checkStatus()
++        let outcome = 'failed'
++        try {
++          if (accessToken) localStorage.setItem('token', accessToken)
++          outcome = await this.checkAuth()
++        } finally {
++          settle?.(outcome)
++        }
++        if (outcome === 'anonymous') await this.checkStatus()
++        else if (outcome === 'authenticated') this.criticalError = null
 +      } finally {
-+        settle?.(outcome)
++        this.processing = false
 +      }
 +    },
      checkAuth() {
        const token = localStorage.getItem('token')
 -      if (!token) return false
+-
+-      this.processing = true
 +      if (!token) return 'anonymous'
 -
 +
-       this.processing = true
-@@ -244,15 +261,19 @@
+       this.$store.commit('user/setAccessToken', token)
+-
++
+       return this.$axios
+         .$post('/api/authorize', null, {
+@@ -242,46 +262,46 @@
+           if (res.user.isOldToken) {
+             this.username = res.user.username
              this.showNewAuthSystemMessage = true
              // Admin user sees link to github discussion
              this.showNewAuthSystemAdminMessage = res.user.type === 'admin' || res.user.type === 'root'
@@ -169,16 +190,54 @@
          .catch((error) => {
 -          console.error('Authorize error', error.response?.status ?? error.code)
 -          return false
+-        })
+-        .finally(() => {
+-          this.processing = false
 +          const status = error?.response?.status
 +          if (status === 401) return 'anonymous'
 +
 +          console.error('Authorize error', Number.isInteger(status) ? status : 'transport')
-+          this.criticalError = status === 503 ? 'starting' : 'unreachable'
++          this.criticalError = error?.serverStarting === true ? 'starting' : 'unreachable'
 +          return 'failed'
          })
-         .finally(() => {
-           this.processing = false
-@@ -311,15 +332,11 @@
+     },
+     checkStatus() {
+-      this.processing = true
+-      this.$axios
++      return this.$axios
+         .$get('/status')
+         .then((data) => {
++          if (typeof data?.isInit !== 'boolean') throw new Error('Unexpected local status response.')
+           this.isInit = data.isInit
+           this.showInitScreen = !data.isInit
+           this.$setServerLanguageCode(data.language)
+           if (this.showInitScreen) {
+             this.ConfigPath = data.ConfigPath || ''
+             this.MetadataPath = data.MetadataPath || ''
+           } else {
+             this.authFormData = data.authFormData
+             this.updateLoginVisibility(data.authMethods || [])
+           }
++          this.criticalError = null
+         })
+         .catch((error) => {
+-          console.error('Status check failed', error.response?.status ?? error.code)
+-          this.criticalError = error.response?.status === 503 && error.response?.data?.ready === false ? 'starting' : 'unreachable'
+-        })
+-        .finally(() => {
+-          this.processing = false
++          const status = error?.response?.status
++          console.error('Status check failed', Number.isInteger(status) ? status : 'transport')
++          this.criticalError = error?.serverStarting === true ? 'starting' : 'unreachable'
+         })
+     },
+     updateLoginVisibility(authMethods) {
+       if (this.$route.query?.error) {
+         this.error = this.$route.query.error
+@@ -308,18 +328,14 @@
+       } else {
+         this.login_openid = false
+       }
      }
    },
 -  async mounted() {
@@ -528,15 +587,51 @@
 +}
 --- a/plugins/axios.js
 +++ b/plugins/axios.js
-@@ -87,6 +87,7 @@
+@@ -26,18 +26,23 @@
+     return Object.assign(new Error('Could not reach the local server.'), { code: 'NETWORK_ERROR' })
    }
- 
+   const uploadMessage = error?.config?.url === '/api/upload' ? uploadResponseMessages[status] : null
+   const safeMessage = uploadMessage || safeResponseMessages[status] ||
+     'The local server could not complete the request.'
+-  return Object.assign(new Error(safeMessage), { response: { status, data: safeMessage } })
++  const serverStarting = status === 503 && (error.serverStarting === true || error.response.data?.ready === false)
++  return Object.assign(new Error(safeMessage), { response: { status, data: safeMessage }, serverStarting })
++}
++
++function isStartupRequest({ method, url } = {}) {
++  return (method === 'get' && url === '/status') ||
++    (method === 'post' && (url === '/api/authorize' || url === '/auth/refresh'))
+ }
+-
++
+ export default function ({ $axios, store, $root, app }) {
+   // Track if we're currently refreshing to prevent multiple refresh attempts
+   let isRefreshing = false
+   let failedQueue = []
+-  let startupRetryUntil = 0
+-
++
+   const processQueue = (error, token = null) => {
+     failedQueue.forEach(({ resolve, reject }) => {
+       if (error) {
+         reject(error)
+@@ -85,10 +90,12 @@
+       config.data = { ...payload, progressRevision: observeRevision?.(target) }
+     }
+   }
+-
++
    $axios.onRequest((config) => {
 +    config.chiefDispatch?.()
++    if (!config.chiefDispatch && isStartupRequest(config)) config.startupRetryUntil ??= Date.now() + 30_000
      if (!config.url) {
        console.error('Axios request missing URL')
        return config
-@@ -118,6 +119,7 @@
+     }
+     if (/^(?:https?:)?\/\//.test(config.url)) return config
+@@ -116,27 +123,22 @@
+   $axios.onError(async (error) => {
+     const originalRequest = error?.config
      const safeError = publicRequestError(error)
      if (safeError.__CANCEL__) throw safeError
      const code = safeError.response?.status
@@ -544,6 +639,67 @@
      if (code === 409 && progressMutation(originalRequest) && error.response?.data?.progressSnapshot) {
        store.commit('user/observeProgressSnapshot', error.response.data.progressSnapshot)
      }
+-
++
+     // The local backend can serve the SPA while it initializes its database.
+-    const { method, url } = originalRequest || {}
+-    const startupRequest = (method === 'get' && url === '/status') ||
+-      (method === 'post' && (url === '/api/authorize' || url === '/auth/refresh'))
+-    if (startupRequest && code === 503 && error.response.data?.ready === false) {
+-      const seconds = Number(error.response.headers?.['retry-after'])
+-      if (Number.isInteger(seconds) && seconds >= 1 && seconds <= 5) {
+-        const now = Date.now()
+-        const delay = seconds * 1000
+-        if (!startupRetryUntil) startupRetryUntil = now + 30 * 1000
+-        if (now + delay <= startupRetryUntil) {
+-          await new Promise((resolve) => setTimeout(resolve, delay))
+-          return $axios(originalRequest)
+-        }
++    if (isStartupRequest(originalRequest) && safeError.serverStarting) {
++      const seconds = Number(error.response?.headers?.['retry-after'])
++      const deadline = originalRequest.startupRetryUntil
++      const delay = seconds * 1000
++      if (Number.isInteger(seconds) && seconds >= 1 && seconds <= 5 && Date.now() + delay <= deadline) {
++        await new Promise((resolve) => setTimeout(resolve, delay))
++        if (Date.now() <= deadline) return $axios(originalRequest)
+       }
+     }
+-
++
+     console.error('Axios request failed', code)
+@@ -170,11 +172,11 @@
+       isRefreshing = true
+-
++
+       try {
+         // Attempt to refresh the token
+         // Updates store if successful, otherwise clears store and throw error
+-        const newAccessToken = await store.dispatch('user/refreshToken')
++        const newAccessToken = await store.dispatch('user/refreshToken', originalRequest.startupRetryUntil)
+         if (!newAccessToken) {
+           throw safeError
+         }
+-
++
+         // Update the original request with new token
+--- a/store/user.js
++++ b/store/user.js
+@@ -172,13 +172,13 @@
+       }
+     } catch (error) {
+       console.error('Failed to load userSettings from local storage', error)
+     }
+   },
+-  refreshToken({ state, commit }) {
++  refreshToken({ state, commit }, startupRetryUntil) {
+     return this.$axios
+-      .$post('/auth/refresh')
++      .$post('/auth/refresh', null, { startupRetryUntil })
+       .then(async (response) => {
+         const newAccessToken = response.user.accessToken
+         commit('setAccessToken', newAccessToken)
+         // Emit event used to re-authenticate socket in default.vue since $root is not available here
+         if (this.$eventBus) {
 --- /dev/null
 +++ b/plugins/chief-actions.client.js
 @@ -0,0 +1,15 @@

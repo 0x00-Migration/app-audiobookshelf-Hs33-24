@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import { spawnSync } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -43,6 +44,33 @@ test('package verification rejects missing, changed, and symlinked notices', asy
     await rm(join(web, 'NOTICE.txt'))
     await symlink(join(source, 'NOTICE.txt'), join(web, 'NOTICE.txt'))
     await expect(verifyNotices(source, web)).rejects.toThrow('NOTICE.txt')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('both Bun and Node CLI executions fail closed and verify a valid package', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'abs-package-notice-cli-'))
+  try {
+    const web = join(root, 'web')
+    await mkdir(web)
+    const script = join(source, 'scripts/verify-package-notices.mjs')
+    const runtimes = [process.execPath, 'node']
+    for (const runtime of runtimes) {
+      const result = spawnSync(runtime, [script, root], { encoding: 'utf8' })
+      expect(result.error).toBeUndefined()
+      expect(result.status).toBe(1)
+      expect(result.stderr).toContain('Expected LICENSE')
+    }
+    for (const name of ['LICENSE', 'NOTICE.txt']) {
+      await writeFile(join(web, name), await readFile(join(source, name)))
+    }
+    for (const runtime of runtimes) {
+      const result = spawnSync(runtime, [script, root], { encoding: 'utf8' })
+      expect(result.error).toBeUndefined()
+      expect(result.status).toBe(0)
+      expect(result.stdout).toContain('Verified byte-identical')
+    }
   } finally {
     await rm(root, { recursive: true, force: true })
   }

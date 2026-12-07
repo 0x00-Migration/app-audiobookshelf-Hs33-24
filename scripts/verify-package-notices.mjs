@@ -1,4 +1,4 @@
-import { constants } from 'node:fs'
+import { constants, realpathSync } from 'node:fs'
 import { copyFile, lstat, readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -30,9 +30,19 @@ export async function stageClientNotices(source, destination) {
   await verifyNotices(source, destination)
 }
 
-if (import.meta.main) {
+function isMainModule(entry = process.argv[1]) {
+  if (!entry) return false
   try {
-    if (process.argv.length !== 3) throw new Error('Usage: bun scripts/verify-package-notices.mjs PACKAGE_DIRECTORY')
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url))
+  } catch (error) {
+    if (error.code === 'ENOENT') return false
+    throw error
+  }
+}
+
+if (isMainModule()) {
+  try {
+    if (process.argv.length !== 3) throw new Error('Usage: bun or node scripts/verify-package-notices.mjs PACKAGE_DIRECTORY')
     await verifyNotices(projectRoot, join(resolve(process.argv[2]), 'web'))
     console.log('Verified byte-identical web/LICENSE and web/NOTICE.txt.')
   } catch (error) {

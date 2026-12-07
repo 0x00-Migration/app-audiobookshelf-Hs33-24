@@ -231,6 +231,67 @@ test('the actual Axios plug-in does not refresh or retransmit an action after 40
   expect(retries).toBe(0)
 })
 
+test('each Axios startup chain shares one deadline with a refresh and a manual retry starts a fresh deadline', async () => {
+  const source = readFileSync(join(temp, 'plugins/axios.js'), 'utf8')
+    .replace('export default function', 'return function')
+  let now = 1000
+  const delays = []
+  const observed = []
+  let onRequest
+  let onError
+  let authorizes = 0
+  let resume = false
+  const axios = async (initial) => {
+    const config = { ...initial, headers: { ...initial.headers, common: {} } }
+    onRequest(config)
+    observed.push({ url: config.url, deadline: config.startupRetryUntil })
+    if (config.url === '/api/authorize') {
+      authorizes++
+      if (resume && authorizes === 4) return { user: { id: 'reader' } }
+      if (!resume && authorizes === 2) return onError({ config, response: { status: 401 } })
+    }
+    return onError({
+      config,
+      response: { status: 503, data: { ready: false, detail: 'discarded-body' }, headers: { 'retry-after': '5' } }
+    })
+  }
+  axios.onRequest = (interceptor) => { onRequest = interceptor }
+  axios.onResponse = () => {}
+  axios.onError = (interceptor) => { onError = interceptor }
+  new Function('Date', 'setTimeout', 'console', source)(
+    { now: () => now },
+    (resolve, delay) => { delays.push(delay); now += delay; queueMicrotask(resolve) },
+    { error() {} }
+  )({
+    $axios: axios, app: { router: { push() {} } },
+    store: {
+      getters: {},
+      dispatch(name, deadline) {
+        expect(name).toBe('user/refreshToken')
+        return axios({ method: 'post', url: '/auth/refresh', startupRetryUntil: deadline })
+      }
+    }
+  })
+  const authorize = () => axios({ method: 'post', url: '/api/authorize' })
+  await expect(authorize()).rejects.toMatchObject({
+    response: { status: 503, data: 'The local server is not ready yet.' }, serverStarting: true
+  })
+  expect(delays).toEqual([5000, 5000, 5000, 5000, 5000, 5000])
+  expect(new Set(observed.map(({ deadline }) => deadline))).toEqual(new Set([31000]))
+  expect(observed.some(({ url }) => url === '/auth/refresh')).toBe(true)
+
+  resume = true
+  expect(await authorize()).toEqual({ user: { id: 'reader' } })
+  expect(delays).toHaveLength(7)
+  expect(observed.slice(-2).map(({ deadline }) => deadline)).toEqual([61000, 61000])
+
+  await expect(axios({ method: 'get', url: '/status', chiefDispatch() {} })).rejects.toMatchObject({
+    response: { status: 503 }, serverStarting: true
+  })
+  expect(delays).toHaveLength(7)
+  expect(observed.at(-1).deadline).toBeUndefined()
+})
+
 function startupFixture() {
   const names = JSON.parse(readFileSync(join(root, 'acde.config.jsonc'), 'utf8')).actions.map(({ name }) => name)
   const window = new EventTarget()
@@ -306,7 +367,7 @@ function stagedHook(file, name, scope = {}) {
   return new Function(...Object.keys(scope), 'return ({' + method[1] + '}).' + name)(...Object.values(scope))
 }
 
-function mountLogin(injected, authorize, token = null, setUser = () => {}) {
+function mountLogin(injected, authorize, token = null, setUser = () => {}, getStatus = async () => ({ isInit: true })) {
   const page = 'pages/login.vue'
   const localStorage = { getItem() { return token } }
   const diagnostics = []
@@ -314,12 +375,17 @@ function mountLogin(injected, authorize, token = null, setUser = () => {}) {
   const login = {
     ...stagedHook(page, 'data')(), ...injected, $route: { query: {} }, setUser,
     $store: { commit() {} },
-    $axios: { $post(path) { requests.push(path); return authorize() } },
+    $axios: {
+      $post(path) { requests.push(path); return authorize() },
+      $get(path) { requests.push(path); return getStatus() }
+    },
+    $setServerLanguageCode() {},
     restoreSavedSession: stagedVueMethod(page, 'restoreSavedSession', { localStorage }),
     checkAuth: stagedVueMethod(page, 'checkAuth', {
       localStorage, console: { error: (...args) => diagnostics.push(args) }
     }),
-    checkStatus() { requests.push('/status') }
+    checkStatus: stagedVueMethod(page, 'checkStatus', { console: { error: (...args) => diagnostics.push(args) } }),
+    updateLoginVisibility: stagedVueMethod(page, 'updateLoginVisibility')
   }
   return { login, requests, diagnostics, finished: stagedHook(page, 'mounted', { localStorage }).call(login) }
 }
@@ -426,7 +492,8 @@ test('unresolved saved login waits for the host abort or the actual final 401 re
 })
 
 for (const [label, error, ui, diagnostic] of [
-  ['503', { response: { status: 503, data: 'test-private-response' } }, 'starting', 503],
+  ['tagged 503', { response: { status: 503, data: 'safe-public-message' }, serverStarting: true }, 'starting', 503],
+  ['untagged 503', { response: { status: 503, data: 'safe-public-message' }, serverStarting: false }, 'unreachable', 503],
   ['500', { response: { status: 500, data: 'test-private-response' } }, 'unreachable', 500],
   ['unexpected 403', { response: { status: 403 } }, 'unreachable', 403],
   ['network failure', { code: 'NETWORK_ERROR' }, 'unreachable', 'transport'],
@@ -454,7 +521,7 @@ for (const [label, error, ui, diagnostic] of [
   })
 }
 
-test('the manual retry restores the saved session without replaying the already failed action', async () => {
+test('manual retry after a tagged 503 restores the saved session without replaying the failed action', async () => {
   const startup = startupFixture()
   startup.start()
   startup.loadHost()
@@ -468,18 +535,18 @@ test('the manual retry restores the saved session without replaying the already 
   let authCalls = 0
   const attempt = mountLogin(injected, () => {
     authCalls++
-    if (authCalls === 1) return Promise.reject({ code: 'NETWORK_ERROR' })
+    if (authCalls === 1) return Promise.reject({ response: { status: 503, data: 'safe-public-message' }, serverStarting: true })
     return recovery.promise
   }, 'test-token', () => client.replaceSession('reader'))
   await attempt.finished
   expect((await first).error.code).toBe('NOT_READY')
-  expect(attempt.login.criticalError).toBe('unreachable')
+  expect(attempt.login.criticalError).toBe('starting')
   expect(attempt.login.processing).toBe(false)
 
   const retry = attempt.login.restoreSavedSession()
   await attempt.login.restoreSavedSession()
   expect(attempt.login.processing).toBe(true)
-  expect(attempt.login.criticalError).toBe('unreachable')
+  expect(attempt.login.criticalError).toBe('starting')
   expect(attempt.requests).toEqual(['/api/authorize', '/api/authorize'])
   recovery.resolve({ user: { id: 'reader' } })
   await retry
@@ -488,6 +555,78 @@ test('the manual retry restores the saved session without replaying the already 
   expect(client.calls).toEqual([])
   expect(await startup.run('find_books', { query: 'book' })).toMatchObject({ ok: true })
   expect(client.calls.map(({ path }) => path)).toEqual(['/api/libraries'])
+})
+
+test('a retry that receives 401 settles the action as anonymous and keeps its prior banner until status succeeds', async () => {
+  const startup = startupFixture()
+  startup.start()
+  startup.loadHost()
+  await startup.registered
+  const client = fixture(() => ({ isInit: true }))
+  client.replaceSession(null)
+  const injected = startup.startNuxt(client)
+  startup.mountRoot()
+  const first = startup.run('resume_book', { itemId: 'book' })
+  const statusStarted = Promise.withResolvers()
+  const status = Promise.withResolvers()
+  let authCalls = 0
+  const attempt = mountLogin(injected, async () => {
+    authCalls++
+    if (authCalls === 1) throw { code: 'NETWORK_ERROR' }
+    throw { response: { status: 401 } }
+  }, 'test-token', () => { throw Error('anonymous authorization must not set a user') }, () => {
+    statusStarted.resolve()
+    return status.promise
+  })
+  await attempt.finished
+  expect((await first).error.code).toBe('NOT_READY')
+  const retry = attempt.login.restoreSavedSession()
+  const duringStatus = startup.run('resume_book', { itemId: 'book' })
+  await statusStarted.promise
+  expect((await duringStatus).error.code).toBe('NOT_AUTHENTICATED')
+  expect(attempt.login.processing).toBe(true)
+  expect(attempt.login.criticalError).toBe('unreachable')
+  expect(attempt.login.isInit).toBe(false)
+  await attempt.login.restoreSavedSession()
+  expect(attempt.requests).toEqual(['/api/authorize', '/api/authorize', '/status'])
+
+  status.resolve({ isInit: true, authMethods: ['openid'] })
+  await retry
+  expect(attempt.login.processing).toBe(false)
+  expect(attempt.login.criticalError).toBeNull()
+  expect(attempt.login.isInit).toBe(true)
+  expect(attempt.login.login_local).toBe(false)
+  expect(attempt.login.login_openid).toBe(true)
+  expect(client.calls.map(({ path }) => path)).toEqual(['/status'])
+})
+
+test('anonymous status failure keeps the starting banner through retry and reveals setup only after success', async () => {
+  const statusStarted = Promise.withResolvers()
+  const status = Promise.withResolvers()
+  let reads = 0
+  const attempt = mountLogin({}, () => { throw Error('no token must not authorize') }, null, () => {}, async () => {
+    reads++
+    if (reads === 1) throw { response: { status: 503, data: 'safe-public-message' }, serverStarting: true }
+    statusStarted.resolve()
+    return status.promise
+  })
+  await attempt.finished
+  expect(attempt.login.criticalError).toBe('starting')
+  expect(attempt.login.showInitScreen).toBe(false)
+  const retry = attempt.login.restoreSavedSession()
+  await statusStarted.promise
+  await attempt.login.restoreSavedSession()
+  expect(attempt.requests).toEqual(['/status', '/status'])
+  expect(attempt.login.criticalError).toBe('starting')
+  expect(attempt.login.processing).toBe(true)
+  expect(attempt.login.showInitScreen).toBe(false)
+
+  status.resolve({ isInit: false })
+  await retry
+  expect(attempt.login.showInitScreen).toBe(true)
+  expect(attempt.login.criticalError).toBeNull()
+  expect(attempt.login.processing).toBe(false)
+  expect(attempt.diagnostics).toEqual([['Status check failed', 503]])
 })
 
 test('a saved legacy token still asks for login and preserves the existing help flags', async () => {
@@ -708,7 +847,7 @@ test('cancellation after closing a prior lease never claims that no request was 
 
 function stagedVueMethod(file, name, scope = {}) {
   const source = readFileSync(join(temp, file), 'utf8')
-  const method = new RegExp(`^    (?:async )?${name}\\([^)]*\\) \\{[\\s\\S]*?^    \\},`, 'm').exec(source)
+  const method = new RegExp(`^    (?:async )?${name}\\([^)]*\\) \\{[\\s\\S]*?^    \\},?`, 'm').exec(source)
   if (!method) throw new Error(`Missing staged Vue method ${name}`)
   return new Function(...Object.keys(scope), `return ({ ${method[0]} }).${name}`)(...Object.values(scope))
 }
