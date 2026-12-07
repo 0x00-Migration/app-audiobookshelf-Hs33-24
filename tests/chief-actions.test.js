@@ -758,6 +758,10 @@ function playbackFixture({ earlyDenial = false, pendingOpen = null } = {}) {
   const handler = {
     mediaReady: true, player, currentSessionId: null, progressSequence: 0, listeningTimeSinceSync: 0,
     getCurrentTime: player.getCurrentTime,
+    studySafeProgress: (time) => time,
+    stopPlayInterval() {},
+    cancelStudyLoop() {},
+    clearPendingSeek() {},
     resetPlayer() { this.currentSessionId = null; events.push('reset') },
     async load(_book, _episode, _play, _rate, _start, attempt) {
       if (pendingOpen) await pendingOpen
@@ -852,7 +856,7 @@ function stagedVueMethod(file, name, scope = {}) {
   return new Function(...Object.keys(scope), `return ({ ${method[0]} }).${name}`)(...Object.values(scope))
 }
 
-test('closing a paused prior lease ignores its progress echo and proceeds to open the new session', async () => {
+test('chief resume protects saved A–B progress, stops the old loop, and ignores the closing lease echo', async () => {
   const layoutUpdate = stagedVueMethod('layouts/default.vue', 'userMediaProgressUpdate')
   const playerUpdate = stagedVueMethod('components/app/MediaPlayerContainer.vue', 'playbackTimeUpdate')
   const source = readFileSync(join(temp, 'players/PlayerHandler.js'), 'utf8')
@@ -884,6 +888,11 @@ test('closing a paused prior lease ignores its progress echo and proceeds to ope
   handler.setSessionId('old-lease')
   handler.progressEpoch = 2
   usePausedPlayer()
+  handler.studyLoop = { start: 5, end: 10, lastClock: pausedTime }
+  handler.studyProgressFloor = 42
+  handler.pendingSeek = { study: true, from: pausedTime }
+  handler.playInterval = setInterval(() => {}, 1000)
+  handler.heartbeatInterval = setInterval(() => {}, 1000)
   let opens = 0
   handler.load = async () => {
     opens++
@@ -892,9 +901,13 @@ test('closing a paused prior lease ignores its progress echo and proceeds to ope
   const request = {
     book: book('item'), playbackTimeout: 1000, signal: new AbortController().signal,
     session: { beforeDispatch() {} },
-    close: async (id, _data, beforeDispatch) => {
+    close: async (id, data, beforeDispatch) => {
+      expect(data).toEqual({ currentTime: 42, timeListened: 0, epoch: 2, seq: 1 })
       beforeDispatch()
       expect(state.playbackSessionId).toBeNull()
+      expect(handler.studyLoop).toBeNull()
+      expect(handler.pendingSeek).toBeNull()
+      expect(handler.playInterval).toBeNull()
       emitProgress(id, pausedTime)
     }
   }
@@ -910,6 +923,8 @@ test('closing a paused prior lease ignores its progress echo and proceeds to ope
     expect(observed).toEqual(['old-lease', 'other-lease'])
     expect(seeks).toEqual([20])
   } finally {
+    handler.stopPlayInterval()
+    clearInterval(handler.heartbeatInterval)
     handler.clearPendingSeek()
   }
 })

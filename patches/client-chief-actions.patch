@@ -410,7 +410,7 @@
        if (studyLoop !== this.studyLoop || this.pendingSeek || !this.playerPlaying) return
 --- /dev/null
 +++ b/players/chiefPlayback.js
-@@ -0,0 +1,158 @@
+@@ -0,0 +1,162 @@
 +import { ChiefActionError } from '../utils/chiefActions'
 +
 +const abort = (code) => { throw new ChiefActionError(code) }
@@ -490,7 +490,7 @@
 +    async closeExisting(player) {
 +      if (!player.currentSessionId || player.sessionExpired) return
 +      const sessionId = player.currentSessionId
-+      const currentTime = player.getCurrentTime()
++      const currentTime = player.studySafeProgress(player.getCurrentTime())
 +      const seq = player.progressSequence + 1
 +      if (!validSessionId(sessionId) || !Number.isFinite(currentTime) || currentTime < 0 ||
 +          !Number.isSafeInteger(player.progressEpoch) || !Number.isSafeInteger(seq) || seq < 1) abort('OUTCOME_UNCERTAIN')
@@ -507,6 +507,10 @@
 +        attempt.closingSessionId = sessionId
 +        player.progressSequence = seq
 +        player.setSessionId(null)
++        player.stopPlayInterval()
++        clearInterval(player.heartbeatInterval)
++        player.cancelStudyLoop()
++        player.clearPendingSeek()
 +      })
 +    },
 +    show() {
