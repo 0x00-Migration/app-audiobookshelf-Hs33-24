@@ -86,15 +86,16 @@
      },
      pauseItem() {
        this.playerHandler.pause()
-@@ -552,6 +579,7 @@
+@@ -552,6 +579,8 @@
      this.$eventBus.$on('playback-time-update', this.playbackTimeUpdate)
      this.$eventBus.$on('play-queue-item', this.playQueueItem)
      this.$eventBus.$on('play-item', this.playLibraryItem)
 +    this.$eventBus.$on('chief-resume-book', this.resumeFromChief)
      this.$eventBus.$on('pause-item', this.pauseItem)
++    this.$chiefActionsReady()
    },
    beforeDestroy() {
-@@ -561,6 +589,8 @@
+@@ -561,6 +590,8 @@
      this.$eventBus.$off('playback-time-update', this.playbackTimeUpdate)
      this.$eventBus.$off('play-queue-item', this.playQueueItem)
      this.$eventBus.$off('play-item', this.playLibraryItem)
@@ -114,8 +115,31 @@
            }
          }
        }
+--- a/pages/login.vue
++++ b/pages/login.vue
+@@ -318,8 +318,10 @@
+     if (localStorage.getItem('token')) {
+       if (await this.checkAuth()) return // if valid user no need to check status
+     }
+-
++
++    // The saved sign-in check is complete; this page requires interactive login.
++    if (!this.$store.state.user.user) this.$chiefActionsReady()
+     this.checkStatus()
+   }
+ }
+ </script>
 --- a/nuxt.config.js
 +++ b/nuxt.config.js
+@@ -27,7 +27,7 @@
+       lang: 'en'
+     },
+     meta: [{ charset: 'utf-8' }, { name: 'viewport', content: 'width=device-width, initial-scale=1' }, { hid: 'description', name: 'description', content: '' }, { hid: 'robots', name: 'robots', content: 'noindex' }],
+-    script: [],
++    script: [{ src: routerBasePath + '/chief-actions.js' }],
+     link: [
+       { rel: 'icon', type: 'image/x-icon', href: routerBasePath + '/favicon.ico' },
+       { rel: 'apple-touch-icon', href: routerBasePath + '/ios_icon.png' }
 @@ -43,7 +43,7 @@
    css: ['@/assets/tailwind.css', '@/assets/app.css'],
  
@@ -445,15 +469,23 @@
      }
 --- /dev/null
 +++ b/plugins/chief-actions.client.js
-@@ -0,0 +1,5 @@
-+import { installChiefActions, makeChiefHandlers } from '@/utils/chiefActions'
+@@ -0,0 +1,13 @@
++import { makeChiefHandlers } from '@/utils/chiefActions'
 +
-+export default function ({ app, store, $axios }) {
-+  installChiefActions(document, window, () => import(/* webpackIgnore: true */ 'acde:actions'), makeChiefHandlers($axios, store, app.$eventBus))
++export default function ({ app, store, $axios }, inject) {
++  const handlers = makeChiefHandlers($axios, store, app.$eventBus)
++  const bind = () => document[Symbol.for('audiobookshelf.chiefActions')]?.(handlers)
++  inject('chiefActionsReady', bind)
++
++  // Public shares use a blank layout and never run the sign-in check.
++  // Keep their actions available for the normal unauthenticated response.
++  window.onNuxtReady(() => {
++    if (app.router.currentRoute.name === 'share-slug') bind()
++  })
 +}
 --- /dev/null
 +++ b/utils/chiefActions.js
-@@ -0,0 +1,325 @@
+@@ -0,0 +1,301 @@
 +const messages = Object.freeze({
 +  INVALID_ARGUMENT: 'The action arguments are invalid.',
 +  NOT_AUTHENTICATED: 'Sign in to Audiobookshelf before using this action.',
@@ -755,27 +787,68 @@
 +    }
 +  }]))
 +}
-+
-+export function installChiefActions(document, pageWindow, importActions, handlers) {
+--- /dev/null
++++ b/static/chief-actions.js
+@@ -0,0 +1,62 @@
++(() => {
 +  const key = Symbol.for('audiobookshelf.chiefActions')
 +  if (document[key]) return
-+  document[key] = true
-+  let disposed = false
++
++  const names = ['find_books', 'resume_book', 'update_book_metadata', 'create_collection_with_books']
++  const waiting = new Set()
 +  const unregister = []
-+  const dispose = () => {
++  let handlers
++  let disposed = false
++
++  document[key] = (readyHandlers) => {
++    if (disposed) return
++    handlers = readyHandlers
++    for (const finish of waiting) finish()
++  }
++
++  function dispose() {
 +    disposed = true
-+    pageWindow.removeEventListener('pagehide', onPageHide)
++    handlers = undefined
++    window.removeEventListener('pagehide', onPageHide)
++    for (const finish of waiting) finish()
 +    for (const remove of unregister.splice(0).reverse()) {
 +      try { remove() } catch { /* The document is unloading. */ }
 +    }
 +  }
-+  const onPageHide = (event) => { if (!event.persisted) dispose() }
-+  pageWindow.addEventListener('pagehide', onPageHide)
-+  Promise.resolve().then(importActions).then(({ actions }) => {
++
++  function onPageHide(event) {
++    if (!event.persisted) dispose()
++  }
++
++  function waitForClient(signal) {
++    return new Promise((resolve) => {
++      const finish = () => {
++        clearTimeout(timeout)
++        signal.removeEventListener('abort', finish)
++        waiting.delete(finish)
++        resolve()
++      }
++      const timeout = setTimeout(finish, 10000)
++      waiting.add(finish)
++      signal.addEventListener('abort', finish, { once: true })
++    })
++  }
++
++  // The host only waits ten seconds for registration. Register before loading
++  // Nuxt and wait for its authenticated routes and player to mount per call.
++  window.addEventListener('pagehide', onPageHide)
++  import('acde:actions').then(({ actions }) => {
 +    if (disposed) return
-+    for (const [name, handler] of Object.entries(handlers)) unregister.push(actions.handle(name, handler))
++    for (const name of names) {
++      unregister.push(actions.handle(name, async (input, call) => {
++        if (!handlers && !disposed && !call.signal.aborted) await waitForClient(call.signal)
++        if (call.signal.aborted) return { error: { code: 'ABORTED_BEFORE_COMMIT', message: 'The action was cancelled before dispatch.' } }
++        if (!handlers) return { error: { code: 'NOT_READY', message: 'The local Audiobookshelf service or player is not ready.' } }
++        return handlers[name](input, call)
++      }))
++    }
 +  }).catch(() => {
 +    dispose()
 +    console.warn('Audiobookshelf host actions unavailable.')
 +  })
-+}
++})()

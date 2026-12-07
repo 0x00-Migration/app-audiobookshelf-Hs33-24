@@ -93,8 +93,9 @@ function getPdfWorker(compilation) {
 }
 
 async function verifyDist(dist, parse, pdfWorker) {
+  const actionBootstrap = '/chief-actions.js'
   await Promise.all([
-    'index.html', '200.html', 'login/index.html', 'upload/index.html',
+    'index.html', '200.html', 'login/index.html', 'upload/index.html', actionBootstrap.slice(1),
     'favicon.ico', 'ios_icon.png', 'icon.svg', 'fonts/MaterialSymbolsRounded.woff2'
   ].map((asset) => requireAsset(dist, asset)))
 
@@ -103,7 +104,15 @@ async function verifyDist(dist, parse, pdfWorker) {
       page.querySelector('base')?.getAttribute('href') !== '/') {
     throw new Error('Generated Audiobookshelf index has an unexpected Nuxt shell or router base')
   }
-  const scripts = page.querySelectorAll('script[src]').map((script) => script.getAttribute('src'))
+  for (const relativePath of ['index.html', '200.html', 'login/index.html']) {
+    const html = relativePath === 'index.html' ? page : parse(await readFile(join(dist, relativePath), 'utf8'))
+    const entry = html.querySelector('script[src]')
+    if (entry?.getAttribute('src') !== actionBootstrap || entry.parentNode !== html.querySelector('head') ||
+        ['async', 'defer', 'type'].some((attribute) => entry.hasAttribute(attribute))) {
+      throw new Error(`Audiobookshelf ${relativePath} must load its action bootstrap in a blocking head script`)
+    }
+  }
+  const scripts = page.querySelectorAll('script[src]').slice(1).map((script) => script.getAttribute('src'))
   const styles = page.querySelectorAll('link[rel=stylesheet]').map((link) => link.getAttribute('href'))
   const compiledFiles = await readdir(join(dist, '_nuxt'), { recursive: true })
   if (!pdfWorker || !compiledFiles.includes(pdfWorker.filename)) throw new Error('The generated PDF worker has no matching child compilation')

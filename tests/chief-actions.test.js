@@ -5,6 +5,7 @@ import { cpSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { createContext, Script } from 'node:vm'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 let temp
@@ -225,33 +226,161 @@ test('the actual Axios plug-in does not refresh or retransmit an action after 40
   expect(retries).toBe(0)
 })
 
-test('host registration is document-scoped and distinguishes BFCache from unload before import', async () => {
-  const page = new EventTarget()
-  const doc = {}
-  const registrations = []
-  const release = []
-  const module = Promise.withResolvers()
-  const handler = () => {}
-  actions.installChiefActions(doc, page, () => module.promise, { find_books: handler })
-  actions.installChiefActions(doc, page, () => { throw new Error('duplicate import') }, { find_books: handler })
-  const event = (persisted) => Object.assign(new Event('pagehide'), { persisted })
-  page.dispatchEvent(event(true))
-  module.resolve({ actions: { handle(name) { registrations.push(name); return () => release.push(name) } } })
-  await new Promise((resolve) => queueMicrotask(resolve))
-  await new Promise((resolve) => queueMicrotask(resolve))
-  expect(registrations).toEqual(['find_books'])
-  expect(release).toEqual([])
-  page.dispatchEvent(event(false))
-  expect(release).toEqual(['find_books'])
+function startupFixture() {
+  const names = JSON.parse(readFileSync(join(root, 'acde.config.jsonc'), 'utf8')).actions.map(({ name }) => name)
+  const window = new EventTarget()
+  const document = {}
+  const callbacks = new Map()
+  const activity = new Map()
+  const registered = Promise.withResolvers()
+  const loading = Promise.withResolvers()
+  const script = new Script(readFileSync(join(temp, 'static/chief-actions.js'), 'utf8'), {
+    importModuleDynamically(specifier) {
+      expect(specifier).toBe('acde:actions')
+      return loading.promise
+    }
+  })
+  const context = createContext({
+    document, window, Symbol, console,
+    setTimeout(finish, delay) {
+      expect(delay).toBe(10000)
+      const timer = Symbol()
+      activity.set(timer, finish)
+      return timer
+    },
+    clearTimeout(timer) { activity.delete(timer) }
+  })
+  return {
+    names, callbacks, activity, registered: registered.promise,
+    start() { script.runInContext(context) },
+    loadHost() {
+      loading.resolve({ actions: {
+        handle(name, handler) {
+          if (callbacks.has(name)) throw Error('duplicate handler')
+          callbacks.set(name, handler)
+          if (callbacks.size === names.length) registered.resolve()
+          return () => callbacks.delete(name)
+        }
+      } })
+    },
+    bind(handlers) { document[Symbol.for('audiobookshelf.chiefActions')](handlers) },
+    startNuxt(handlers) {
+      const source = readFileSync(join(temp, 'plugins/chief-actions.client.js'), 'utf8')
+        .replace(/^import .*$/m, '')
+        .replace('export default function', 'return function')
+      const plugin = new Function('document', 'window', 'makeChiefHandlers', source)(document, window, () => handlers)
+      const injected = {}
+      let onReady
+      window.onNuxtReady = (callback) => { onReady = callback }
+      const app = { router: { currentRoute: { name: 'login' } } }
+      plugin({ app }, (name, method) => { injected['$' + name] = method })
+      onReady?.()
+      return injected
+    },
+    hide(persisted) { window.dispatchEvent(Object.assign(new Event('pagehide'), { persisted })) },
+    run(name, input, controller = new AbortController()) { return callbacks.get(name)(input, { signal: controller.signal }) },
+    expire() { for (const finish of activity.values()) finish() }
+  }
+}
 
-  const late = Promise.withResolvers()
-  const nextPage = new EventTarget()
-  actions.installChiefActions({}, nextPage, () => late.promise, { resume_book: handler })
-  nextPage.dispatchEvent(event(false))
-  late.resolve({ actions: { handle(name) { registrations.push(name); return () => {} } } })
-  await new Promise((resolve) => queueMicrotask(resolve))
-  await new Promise((resolve) => queueMicrotask(resolve))
-  expect(registrations).toEqual(['find_books'])
+function mountedHook(file, scope = {}) {
+  const source = readFileSync(join(temp, file), 'utf8')
+  const method = /^  ((?:async )?mounted\(\) \{[\s\S]*?^  \})/m.exec(source)
+  if (!method) throw new Error('Missing staged Vue mounted hook in ' + file)
+  return new Function(...Object.keys(scope), 'return ({' + method[1] + '}).mounted')(...Object.values(scope))
+}
+
+test('the first resume waits through Nuxt and saved login until the protected player installs its action listener', async () => {
+  const setup = startupFixture()
+  setup.start()
+  setup.start()
+  setup.hide(true)
+  setup.loadHost()
+  await setup.registered
+  expect([...setup.callbacks.keys()]).toEqual(setup.names)
+  const firstResume = setup.run('resume_book', { itemId: 'book' })
+  expect(setup.activity.size).toBe(1)
+  const listeners = new Set()
+  let calls = 0
+  const injected = setup.startNuxt({ resume_book(input, call) {
+    expect(call.signal.aborted).toBe(false)
+    expect(listeners.has('chief-resume-book')).toBe(true)
+    calls++
+    return { ok: true, output: { itemId: input.itemId, currentTime: 20.5 } }
+  } })
+  const auth = Promise.withResolvers()
+  const mountLogin = mountedHook('pages/login.vue', { localStorage: { getItem() { return 'test-token' } } })
+  const checking = mountLogin.call({
+    ...injected, $route: { query: {} }, checkAuth: () => auth.promise,
+    checkStatus() { throw Error('successful authorization should navigate to the protected layout') }
+  })
+  expect(setup.activity.size).toBe(1)
+  expect(calls).toBe(0)
+  auth.resolve(true)
+  await checking
+  expect(setup.activity.size).toBe(1)
+  expect(calls).toBe(0)
+  mountedHook('components/app/MediaPlayerContainer.vue').call({
+    ...injected, $eventBus: { $on(name) { listeners.add(name) } }
+  })
+  expect(await firstResume).toEqual({ ok: true, output: { itemId: 'book', currentTime: 20.5 } })
+  expect(calls).toBe(1)
+  expect(setup.activity.size).toBe(0)
+  setup.hide(false)
+  expect(setup.callbacks.size).toBe(0)
+})
+
+test('an unsuccessful saved sign-in resolves the pending action as anonymous without waiting for interactive login', async () => {
+  const setup = startupFixture()
+  setup.start()
+  setup.loadHost()
+  await setup.registered
+  const firstResume = setup.run('resume_book', { itemId: 'book' })
+  const client = fixture(() => ({ isInit: true }))
+  client.replaceSession(null)
+  const injected = setup.startNuxt(client.handlers)
+  const auth = Promise.withResolvers()
+  const mountLogin = mountedHook('pages/login.vue', { localStorage: { getItem() { return 'test-token' } } })
+  const checking = mountLogin.call({
+    ...injected, $route: { query: {} }, $store: { state: { user: { user: null } } },
+    checkAuth: () => auth.promise, checkStatus() {}
+  })
+  expect(client.calls).toEqual([])
+  expect(setup.activity.size).toBe(1)
+  auth.resolve(false)
+  await checking
+  expect((await firstResume).error.code).toBe('NOT_AUTHENTICATED')
+  expect(client.calls.map((call) => call.path)).toEqual(['/status'])
+  expect(setup.activity.size).toBe(0)
+})
+
+test('cold calls cancelled, timed out, or unloaded before client readiness never dispatch', async () => {
+  const setup = startupFixture()
+  setup.start()
+  setup.loadHost()
+  await setup.registered
+  const aborted = new AbortController()
+  const first = setup.run('resume_book', { itemId: 'book' }, aborted)
+  aborted.abort()
+  expect((await first).error.code).toBe('ABORTED_BEFORE_COMMIT')
+
+  const second = setup.run('resume_book', { itemId: 'book' })
+  setup.expire()
+  expect((await second).error.code).toBe('NOT_READY')
+
+  const third = setup.run('resume_book', { itemId: 'book' })
+  setup.hide(false)
+  setup.bind({ resume_book() { throw Error('an unloaded action cannot run') } })
+  expect((await third).error.code).toBe('NOT_READY')
+  expect(setup.activity.size).toBe(0)
+  expect(setup.callbacks.size).toBe(0)
+
+  const late = startupFixture()
+  late.start()
+  late.hide(false)
+  late.loadHost()
+  await new Promise((resolve) => setImmediate(resolve))
+  expect(late.callbacks.size).toBe(0)
 })
 
 function playbackFixture({ earlyDenial = false, pendingOpen = null } = {}) {
