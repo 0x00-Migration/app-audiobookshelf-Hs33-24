@@ -114,11 +114,40 @@ function getPdfWorker(compilation) {
   return { filename: files[0], size: assets[files[0]].size() }
 }
 
-async function verifyDist(dist, parse, pdfWorker, bootstrap) {
+async function inlineChiefBootstrap(dist, parse, bootstrap) {
   const actionBootstrap = '/chief-actions.js'
-  const entryPages = ['index.html', '200.html', 'login/index.html', 'upload/index.html']
+  if (/<\/script/i.test(bootstrap) || await readFile(join(dist, actionBootstrap.slice(1)), 'utf8') !== bootstrap) {
+    throw new Error('Audiobookshelf generated action bootstrap differs from its manifest and error contract')
+  }
+  const files = await readdir(dist, { recursive: true })
+  const tag = /<script\b[^>]*\bsrc="\/chief-actions\.js"[^>]*><\/script>/g
+  for (const relativePath of files.filter((file) => file.endsWith('.html'))) {
+    const path = join(dist, relativePath)
+    const source = await readFile(path, 'utf8')
+    const html = parse(source)
+    const head = html.querySelector('head')
+    const entry = html.querySelector('script')
+    if (entry?.getAttribute('src') !== actionBootstrap || entry.parentNode !== head ||
+        ['async', 'defer', 'type'].some((attribute) => entry.hasAttribute(attribute)) ||
+        [...source.matchAll(tag)].length !== 1) {
+      throw new Error(`Audiobookshelf ${relativePath} must load its action bootstrap first in the document head`)
+    }
+    const inline = source.replace(tag, () => `<script data-audiobookshelf-chief>${bootstrap}</script>`)
+    const inlinePage = parse(inline)
+    const first = inlinePage.querySelector('script')
+    const referrer = inlinePage.querySelector('head meta[name="referrer"]')
+    if (!first?.hasAttribute('data-audiobookshelf-chief') || first.parentNode !== inlinePage.querySelector('head') ||
+        first.rawText !== bootstrap || referrer?.getAttribute('content') !== 'no-referrer') {
+      throw new Error(`Audiobookshelf ${relativePath} lost its startup script or referrer policy`)
+    }
+    await writeFile(path, inline)
+  }
+  await rm(join(dist, actionBootstrap.slice(1)))
+}
+
+async function verifyDist(dist, parse, pdfWorker) {
   await Promise.all([
-    ...entryPages, actionBootstrap.slice(1),
+    'index.html', '200.html', 'login/index.html', 'upload/index.html',
     'favicon.ico', 'ios_icon.png', 'icon.svg', 'fonts/MaterialSymbolsRounded.woff2'
   ].map((asset) => requireAsset(dist, asset)))
 
@@ -127,22 +156,7 @@ async function verifyDist(dist, parse, pdfWorker, bootstrap) {
       page.querySelector('base')?.getAttribute('href') !== '/') {
     throw new Error('Generated Audiobookshelf index has an unexpected Nuxt shell or router base')
   }
-  if (await readFile(join(dist, actionBootstrap.slice(1)), 'utf8') !== bootstrap) {
-    throw new Error('Audiobookshelf generated action bootstrap differs from its manifest and error contract')
-  }
-  for (const relativePath of entryPages) {
-    const html = relativePath === 'index.html' ? page : parse(await readFile(join(dist, relativePath), 'utf8'))
-    const entry = html.querySelector('script[src]')
-    if (entry?.getAttribute('src') !== actionBootstrap || entry.parentNode !== html.querySelector('head') ||
-        ['async', 'defer', 'type'].some((attribute) => entry.hasAttribute(attribute))) {
-      throw new Error(`Audiobookshelf ${relativePath} must load its action bootstrap in a blocking head script`)
-    }
-    const referrer = html.querySelector('head meta[name="referrer"]')
-    if (referrer?.getAttribute('content') !== 'no-referrer') {
-      throw new Error(`Audiobookshelf ${relativePath} must set its referrer policy for a packaged entry`)
-    }
-  }
-  const scripts = page.querySelectorAll('script[src]').slice(1).map((script) => script.getAttribute('src'))
+  const scripts = page.querySelectorAll('script[src]').map((script) => script.getAttribute('src'))
   const styles = page.querySelectorAll('link[rel=stylesheet]').map((link) => link.getAttribute('href'))
   const compiledFiles = await readdir(join(dist, '_nuxt'), { recursive: true })
   if (!pdfWorker || !compiledFiles.includes(pdfWorker.filename)) throw new Error('The generated PDF worker has no matching child compilation')
@@ -205,7 +219,8 @@ async function generateClient(clientRoot, dist, env, bootstrap) {
     // The Nuxt CLI starts a listener before generation. Generator renders this SPA in process.
     const { errors } = await new Generator(nuxt, new Builder(nuxt)).generate()
     if (errors.length) throw new Error(`Nuxt failed to generate ${errors.length} page(s)`)
-    await verifyDist(dist, parse, pdfWorker, bootstrap)
+    await inlineChiefBootstrap(dist, parse, bootstrap)
+    await verifyDist(dist, parse, pdfWorker)
   } finally {
     try {
       await nuxt?.close()

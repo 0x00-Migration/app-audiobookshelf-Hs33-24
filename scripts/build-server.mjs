@@ -70,6 +70,18 @@ try {
     stagedUpstream: staging,
     dialectModule: join(project, 'node_modules', 'sequelize', 'lib', 'dialects', 'sqlite', 'connection-manager.js')
   })
+  // Keep business modules out of the first, small private-socket entry point.
+  const bundle = await Bun.build({
+    entrypoints: [join(staging, 'abs-entry.cjs')],
+    outdir: staging,
+    naming: 'abs-entry.mjs',
+    target: 'node',
+    external: ['bun', 'bun:*']
+  })
+  if (!bundle.success) {
+    for (const message of bundle.logs) console.error(message.message)
+    throw new Error('Cannot bundle the Audiobookshelf service.')
+  }
   await chmod(staging, 0o755)
   await publishServer(staging)
 } finally {

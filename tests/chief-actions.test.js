@@ -306,10 +306,21 @@ function stagedHook(file, name, scope = {}) {
   return new Function(...Object.keys(scope), 'return ({' + method[1] + '}).' + name)(...Object.values(scope))
 }
 
-function mountLogin(injected, checkAuth, token = null) {
+function mountLogin(injected, authorize, token = null, setUser = () => {}) {
+  const page = 'pages/login.vue'
   const localStorage = { getItem() { return token } }
-  const login = { ...injected, $route: { query: {} }, checkAuth, checkStatus() {} }
-  return stagedHook('pages/login.vue', 'mounted', { localStorage }).call(login)
+  const diagnostics = []
+  const requests = []
+  const login = {
+    ...injected, $route: { query: {} }, setUser, criticalError: null,
+    $store: { commit() {} },
+    $axios: { $post(path) { requests.push(path); return authorize() } },
+    checkAuth: stagedVueMethod(page, 'checkAuth', {
+      localStorage, console: { error: (...args) => diagnostics.push(args) }
+    }),
+    checkStatus() { requests.push('/status') }
+  }
+  return { login, requests, diagnostics, finished: stagedHook(page, 'mounted', { localStorage }).call(login) }
 }
 
 function mountPlayer(injected, client, onPlayback) {
@@ -361,15 +372,12 @@ test('cold concurrent actions wait for saved login; only resume waits until the 
   startup.mountRoot()
 
   const authorization = Promise.withResolvers()
-  const login = mountLogin(injected, async () => {
-    await authorization.promise
-    client.replaceSession('reader')
-    return true
-  }, 'test-token')
+  const { finished } = mountLogin(injected, () => authorization.promise, 'test-token',
+    () => client.replaceSession('reader'))
   await Promise.resolve()
   expect(client.calls).toEqual([])
-  authorization.resolve()
-  await login
+  authorization.resolve({ user: { id: 'reader' } })
+  await finished
   expect(await find).toMatchObject({ ok: true })
   expect(await metadata).toMatchObject({ ok: true, output: { title: 'Revised', authors: ['Author'] } })
   expect(await collection).toMatchObject({ ok: true, output: { collectionId: 'collection', itemIds: ['book'] } })
@@ -391,7 +399,7 @@ test('cold concurrent actions wait for saved login; only resume waits until the 
   expect(startup.traces.every((args) => args.length === 1 && /^\[abs-chief\] [a-z-]+$/.test(args[0]))).toBe(true)
 })
 
-test('unresolved or rejected login drains only on host abort or an actual readiness outcome', async () => {
+test('unresolved saved login waits for the host abort or the actual final 401 result', async () => {
   const startup = startupFixture()
   startup.start()
   startup.loadHost()
@@ -404,19 +412,64 @@ test('unresolved or rejected login drains only on host abort or an actual readin
   const cancelled = startup.run('resume_book', { itemId: 'book' }, cancellation)
   const firstResume = startup.run('resume_book', { itemId: 'book' })
   const auth = Promise.withResolvers()
-  const login = mountLogin(injected, () => auth.promise, 'test-token')
+  const attempt = mountLogin(injected, () => auth.promise, 'test-token')
   expect(client.calls).toEqual([])
   cancellation.abort()
   expect((await cancelled).error.code).toBe('ABORTED_BEFORE_COMMIT')
-  auth.resolve(false)
-  await login
+  auth.reject({ response: { status: 401 } })
+  await attempt.finished
   expect((await firstResume).error.code).toBe('NOT_AUTHENTICATED')
   expect(client.calls.map(({ path }) => path)).toEqual(['/status'])
+  expect(attempt.requests).toEqual(['/api/authorize', '/status'])
+  expect(attempt.login.criticalError).toBeNull()
+})
 
-  const thrown = mountLogin(injected, () => { throw Error('saved sign-in failed') }, 'test-token')
-  await expect(thrown).rejects.toThrow('saved sign-in failed')
-  expect((await startup.run('resume_book', { itemId: 'book' })).error.code).toBe('NOT_READY')
-  expect(startup.traces).toContainEqual(['[abs-chief] result-error'])
+for (const [label, error, ui, diagnostic] of [
+  ['503', { response: { status: 503, data: 'test-private-response' } }, 'starting', 503],
+  ['500', { response: { status: 500, data: 'test-private-response' } }, 'unreachable', 500],
+  ['network failure', { code: 'NETWORK_ERROR' }, 'unreachable', 'transport'],
+  ['timeout', { code: 'ECONNABORTED' }, 'unreachable', 'transport']
+]) {
+  test('actual saved authorization treats ' + label + ' as unavailable even when status would recover', async () => {
+    const startup = startupFixture()
+    startup.start()
+    startup.loadHost()
+    await startup.registered
+    const client = fixture(() => ({ isInit: true }))
+    client.replaceSession(null)
+    const injected = startup.startNuxt(client)
+    startup.mountRoot()
+    const resume = startup.run('resume_book', { itemId: 'book' })
+    const attempt = mountLogin(injected, () => Promise.reject(error), 'test-token',
+      () => { throw Error('failed authorization must not set a user') })
+    await attempt.finished
+    expect((await resume).error.code).toBe('NOT_READY')
+    expect(attempt.login.criticalError).toBe(ui)
+    expect(attempt.login.processing).toBe(false)
+    expect(attempt.requests).toEqual(['/api/authorize'])
+    expect(attempt.diagnostics).toEqual([['Authorize error', diagnostic]])
+    expect(client.calls).toEqual([])
+  })
+}
+
+test('a saved legacy token still asks for login and preserves the existing help flags', async () => {
+  const startup = startupFixture()
+  startup.start()
+  startup.loadHost()
+  await startup.registered
+  const client = fixture(() => ({ isInit: true }))
+  client.replaceSession(null)
+  const injected = startup.startNuxt(client)
+  startup.mountRoot()
+  const resume = startup.run('resume_book', { itemId: 'book' })
+  const attempt = mountLogin(injected, () => Promise.resolve({ user: { isOldToken: true, username: 'reader', type: 'root' } }),
+    'test-token', () => { throw Error('a legacy token must not set a user') })
+  await attempt.finished
+  expect((await resume).error.code).toBe('NOT_AUTHENTICATED')
+  expect(attempt.login.criticalError).toBeNull()
+  expect(attempt.login.showNewAuthSystemMessage).toBe(true)
+  expect(attempt.login.showNewAuthSystemAdminMessage).toBe(true)
+  expect(attempt.requests).toEqual(['/api/authorize', '/status'])
 })
 
 test('server setup, public share, and error shells resolve with their applicable readiness outcome', async () => {
@@ -429,8 +482,10 @@ test('server setup, public share, and error shells resolve with their applicable
   const injected = startup.startNuxt(client)
   startup.mountRoot()
   const initialSetup = startup.run('resume_book', { itemId: 'book' })
-  await mountLogin(injected, () => { throw Error('the setup screen has no token') })
+  const attempt = mountLogin(injected, () => { throw Error('the setup screen has no token') })
+  await attempt.finished
   expect((await initialSetup).error.code).toBe('NOT_AUTHENTICATED')
+  expect(attempt.requests).toEqual(['/status'])
   startup.useRoute('share-slug', 'blank')
   expect((await startup.run('resume_book', { itemId: 'book' })).error.code).toBe('NOT_AUTHENTICATED')
   client.replaceSession('reader')
@@ -613,11 +668,11 @@ test('cancellation after closing a prior lease never claims that no request was 
 })
 
 
-function stagedVueMethod(file, name) {
+function stagedVueMethod(file, name, scope = {}) {
   const source = readFileSync(join(temp, file), 'utf8')
   const method = new RegExp(`^    ${name}\\([^)]*\\) \\{[\\s\\S]*?^    \\},`, 'm').exec(source)
   if (!method) throw new Error(`Missing staged Vue method ${name}`)
-  return new Function(`return ({ ${method[0]} }).${name}`)()
+  return new Function(...Object.keys(scope), `return ({ ${method[0]} }).${name}`)(...Object.values(scope))
 }
 
 test('closing a paused prior lease ignores its progress echo and proceeds to open the new session', async () => {

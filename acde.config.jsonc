@@ -6,8 +6,12 @@
   "icon": "book",
   "framework": "none",
   "public": ".dopame-build/client",
-  "backend": { "entry": "server.js", "port": 3000 },
-  "entry": ".dopame-build/client/index.html",
+  "backend": {
+    "entry": "server.js",
+    "port": 3000,
+    "files": [".dopame-build/server/abs-entry.mjs", ".dopame-build/media-tools"]
+  },
+  "entry": "/",
   "multiple": false,
   "capabilities": {},
   "actions": [

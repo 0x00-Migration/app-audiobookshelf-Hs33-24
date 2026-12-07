@@ -118,7 +118,43 @@
        }
 --- a/pages/login.vue
 +++ b/pages/login.vue
-@@ -313,13 +313,24 @@
+@@ -225,6 +225,6 @@
+     },
+     checkAuth() {
+       const token = localStorage.getItem('token')
+-      if (!token) return false
++      if (!token) return 'anonymous'
+-
++
+       this.processing = true
+@@ -244,15 +244,19 @@
+             this.showNewAuthSystemMessage = true
+             // Admin user sees link to github discussion
+             this.showNewAuthSystemAdminMessage = res.user.type === 'admin' || res.user.type === 'root'
+-            return false
++            return 'anonymous'
+           }
+-
++
+           this.setUser(res)
+-          return true
++          return 'authenticated'
+         })
+         .catch((error) => {
+-          console.error('Authorize error', error.response?.status ?? error.code)
+-          return false
++          const status = error?.response?.status
++          if (status === 401) return 'anonymous'
++
++          console.error('Authorize error', Number.isInteger(status) ? status : 'transport')
++          this.criticalError = status === 503 ? 'starting' : 'unreachable'
++          return 'failed'
+         })
+         .finally(() => {
+           this.processing = false
+@@ -311,15 +315,22 @@
+     }
+   },
    async mounted() {
 -    // Token passed as query parameter after successful oidc login
 -    if (this.$route.query?.accessToken) {
@@ -137,12 +173,8 @@
 +      if (this.$route.query?.accessToken) {
 +        localStorage.setItem('token', this.$route.query.accessToken)
 +      }
-+      if (localStorage.getItem('token') && await this.checkAuth()) {
-+        outcome = 'authenticated'
-+        return // if valid user no need to check status
-+      }
-+      this.checkStatus()
-+      outcome = 'anonymous'
++      outcome = await this.checkAuth()
++      if (outcome === 'anonymous') this.checkStatus()
 +    } finally {
 +      settle?.(outcome)
 +    }
