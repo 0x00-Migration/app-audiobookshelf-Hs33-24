@@ -2,8 +2,9 @@ import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { cp, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, rmdir, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { stageClientNotices } from './verify-package-notices.mjs'
 
 const projectRoot = fileURLToPath(new URL('../', import.meta.url))
 const buildRoot = join(projectRoot, '.dopame-build')
@@ -218,18 +219,20 @@ async function generateClient(clientRoot, dist, env, bootstrap) {
   }
 }
 
-async function publish(dist, workDir) {
-  const lock = join(buildRoot, 'client.lock')
-  const backup = join(buildRoot, `${basename(workDir)}.previous`)
+export async function publishClient(dist, workDir, destination = output) {
+  await stageClientNotices(projectRoot, dist)
+  const outputRoot = dirname(destination)
+  const lock = join(outputRoot, 'client.lock')
+  const backup = join(outputRoot, `${basename(workDir)}.previous`)
   await mkdir(lock)
   try {
-    const current = await entryAt(output)
-    if (current && !current.isDirectory()) throw new Error(`Expected an output directory at ${output}`)
-    if (current) await rename(output, backup)
+    const current = await entryAt(destination)
+    if (current && !current.isDirectory()) throw new Error(`Expected an output directory at ${destination}`)
+    if (current) await rename(destination, backup)
     try {
-      await rename(dist, output)
+      await rename(dist, destination)
     } catch (error) {
-      if (current) await rename(backup, output)
+      if (current) await rename(backup, destination)
       throw error
     }
     if (current) await rm(backup, { recursive: true })
@@ -262,7 +265,7 @@ async function buildClient() {
     const bootstrap = await prepareChiefBootstrap(clientRoot)
     await installClient(clientRoot, cacheDir, env)
     await generateClient(clientRoot, dist, env, bootstrap)
-    await publish(dist, workDir)
+    await publishClient(dist, workDir)
     console.log('Generated Audiobookshelf SPA in .dopame-build/client/')
   } finally {
     await rm(workDir, { recursive: true, force: true })

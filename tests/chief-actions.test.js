@@ -312,9 +312,10 @@ function mountLogin(injected, authorize, token = null, setUser = () => {}) {
   const diagnostics = []
   const requests = []
   const login = {
-    ...injected, $route: { query: {} }, setUser, criticalError: null,
+    ...stagedHook(page, 'data')(), ...injected, $route: { query: {} }, setUser,
     $store: { commit() {} },
     $axios: { $post(path) { requests.push(path); return authorize() } },
+    restoreSavedSession: stagedVueMethod(page, 'restoreSavedSession', { localStorage }),
     checkAuth: stagedVueMethod(page, 'checkAuth', {
       localStorage, console: { error: (...args) => diagnostics.push(args) }
     }),
@@ -427,6 +428,7 @@ test('unresolved saved login waits for the host abort or the actual final 401 re
 for (const [label, error, ui, diagnostic] of [
   ['503', { response: { status: 503, data: 'test-private-response' } }, 'starting', 503],
   ['500', { response: { status: 500, data: 'test-private-response' } }, 'unreachable', 500],
+  ['unexpected 403', { response: { status: 403 } }, 'unreachable', 403],
   ['network failure', { code: 'NETWORK_ERROR' }, 'unreachable', 'transport'],
   ['timeout', { code: 'ECONNABORTED' }, 'unreachable', 'transport']
 ]) {
@@ -451,6 +453,42 @@ for (const [label, error, ui, diagnostic] of [
     expect(client.calls).toEqual([])
   })
 }
+
+test('the manual retry restores the saved session without replaying the already failed action', async () => {
+  const startup = startupFixture()
+  startup.start()
+  startup.loadHost()
+  await startup.registered
+  const client = fixture(() => ({ libraries: [] }))
+  client.replaceSession(null)
+  const injected = startup.startNuxt(client)
+  startup.mountRoot()
+  const first = startup.run('resume_book', { itemId: 'book' })
+  const recovery = Promise.withResolvers()
+  let authCalls = 0
+  const attempt = mountLogin(injected, () => {
+    authCalls++
+    if (authCalls === 1) return Promise.reject({ code: 'NETWORK_ERROR' })
+    return recovery.promise
+  }, 'test-token', () => client.replaceSession('reader'))
+  await attempt.finished
+  expect((await first).error.code).toBe('NOT_READY')
+  expect(attempt.login.criticalError).toBe('unreachable')
+  expect(attempt.login.processing).toBe(false)
+
+  const retry = attempt.login.restoreSavedSession()
+  await attempt.login.restoreSavedSession()
+  expect(attempt.login.processing).toBe(true)
+  expect(attempt.login.criticalError).toBe('unreachable')
+  expect(attempt.requests).toEqual(['/api/authorize', '/api/authorize'])
+  recovery.resolve({ user: { id: 'reader' } })
+  await retry
+  expect(attempt.login.criticalError).toBeNull()
+  expect(attempt.login.processing).toBe(false)
+  expect(client.calls).toEqual([])
+  expect(await startup.run('find_books', { query: 'book' })).toMatchObject({ ok: true })
+  expect(client.calls.map(({ path }) => path)).toEqual(['/api/libraries'])
+})
 
 test('a saved legacy token still asks for login and preserves the existing help flags', async () => {
   const startup = startupFixture()
@@ -670,7 +708,7 @@ test('cancellation after closing a prior lease never claims that no request was 
 
 function stagedVueMethod(file, name, scope = {}) {
   const source = readFileSync(join(temp, file), 'utf8')
-  const method = new RegExp(`^    ${name}\\([^)]*\\) \\{[\\s\\S]*?^    \\},`, 'm').exec(source)
+  const method = new RegExp(`^    (?:async )?${name}\\([^)]*\\) \\{[\\s\\S]*?^    \\},`, 'm').exec(source)
   if (!method) throw new Error(`Missing staged Vue method ${name}`)
   return new Function(...Object.keys(scope), `return ({ ${method[0]} }).${name}`)(...Object.values(scope))
 }
