@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test'
 import { EventEmitter } from 'node:events'
 import { spawnSync } from 'node:child_process'
-import { cpSync, mkdtempSync, rmSync } from 'node:fs'
+import { cpSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -357,4 +357,74 @@ test('cancellation after closing a prior lease never claims that no request was 
   const outcome = setup.run()
   await expect(outcome).rejects.toMatchObject({ code: 'OPERATION_FAILED' })
   expect(setup.events).toEqual(['reset', 'hidden'])
+})
+
+
+function stagedVueMethod(file, name) {
+  const source = readFileSync(join(temp, file), 'utf8')
+  const method = new RegExp(`^    ${name}\\([^)]*\\) \\{[\\s\\S]*?^    \\},`, 'm').exec(source)
+  if (!method) throw new Error(`Missing staged Vue method ${name}`)
+  return new Function(`return ({ ${method[0]} }).${name}`)()
+}
+
+test('closing a paused prior lease ignores its progress echo and proceeds to open the new session', async () => {
+  const layoutUpdate = stagedVueMethod('layouts/default.vue', 'userMediaProgressUpdate')
+  const playerUpdate = stagedVueMethod('components/app/MediaPlayerContainer.vue', 'playbackTimeUpdate')
+  const source = readFileSync(join(temp, 'players/PlayerHandler.js'), 'utf8')
+    .replace(/^import (\w+) from '\.\/\w+'$/gm, 'const $1 = class {}')
+  const { default: PlayerHandler } = await import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`)
+  const pausedTime = 8.154666667
+  const state = { globals: { isCasting: false }, playbackSessionId: 'old-lease', streamIsPlaying: false }
+  const observed = []
+  const seeks = []
+  const store = {
+    state,
+    getters: { getIsMediaStreaming: (item) => item === 'item' },
+    commit(type, value) {
+      if (type === 'setPlaybackSessionId') state.playbackSessionId = value
+      if (type === 'user/updateMediaProgress') observed.push(value.sessionId)
+    }
+  }
+  const handler = new PlayerHandler({ $store: store, setCurrentTime() {} })
+  const component = { playerHandler: handler }
+  const emitProgress = (sessionId, currentTime) => layoutUpdate.call({
+    $store: store,
+    $eventBus: { $emit(event, ...args) { if (event === 'playback-time-update') playerUpdate.call(component, ...args) } }
+  }, { sessionId, data: { libraryItemId: 'item', currentTime } })
+  const usePausedPlayer = () => {
+    handler.mediaReady = true
+    handler.playerState = 'PAUSED'
+    handler.player = { getCurrentTime: () => pausedTime, seek(time) { seeks.push(time) }, destroy() {} }
+  }
+  handler.setSessionId('old-lease')
+  handler.progressEpoch = 2
+  usePausedPlayer()
+  let opens = 0
+  handler.load = async () => {
+    opens++
+    throw new actions.ChiefActionError('GESTURE_REQUIRED')
+  }
+  const request = {
+    book: book('item'), playbackTimeout: 1000, signal: new AbortController().signal,
+    session: { beforeDispatch() {} },
+    close: async (id, _data, beforeDispatch) => {
+      beforeDispatch()
+      expect(state.playbackSessionId).toBeNull()
+      emitProgress(id, pausedTime)
+    }
+  }
+  try {
+    await expect(playback.runChiefPlayback(handler, request, 1, () => {}, () => {})).rejects.toMatchObject({ code: 'GESTURE_REQUIRED' })
+    expect(opens).toBe(1)
+    expect(observed).toEqual(['old-lease'])
+    expect(seeks).toEqual([])
+
+    usePausedPlayer()
+    handler.setSessionId('new-lease')
+    emitProgress('other-lease', 20)
+    expect(observed).toEqual(['old-lease', 'other-lease'])
+    expect(seeks).toEqual([20])
+  } finally {
+    handler.clearPendingSeek()
+  }
 })

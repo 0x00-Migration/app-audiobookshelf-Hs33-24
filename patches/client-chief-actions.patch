@@ -8,7 +8,19 @@
  
  export default {
    data() {
-@@ -329,6 +330,11 @@
+@@ -295,8 +296,9 @@
+     seek(time) {
+       this.playerHandler.seek(time)
+     },
+-    playbackTimeUpdate(time) {
+-      // When updating progress from another session
++    playbackTimeUpdate(time, sessionId) {
++      // The server can send the prior lease's saved progress while the action is replacing it.
++      if (sessionId && sessionId === this.playerHandler.chiefPlayback?.closingSessionId) return
+       this.playerHandler.seek(time, false)
+     },
+     setCurrentTime(time) {
+@@ -329,6 +331,11 @@
        this.showBookmarksModal = false
      },
      async closePlayer() {
@@ -20,7 +32,7 @@
        if (await this.playerHandler.closePlayer()) this.$store.commit('setMediaPlaying', null)
      },
      mediaSessionPlay() {
-@@ -495,6 +501,11 @@
+@@ -495,6 +502,11 @@
        })
      },
      async playLibraryItem(payload) {
@@ -32,7 +44,7 @@
        const libraryItemId = payload.libraryItemId
        const episodeId = payload.episodeId || null
  
-@@ -513,19 +524,34 @@
+@@ -513,19 +525,34 @@
        })
        if (!libraryItem) return
  
@@ -74,7 +86,7 @@
      },
      pauseItem() {
        this.playerHandler.pause()
-@@ -552,6 +578,7 @@
+@@ -552,6 +579,7 @@
      this.$eventBus.$on('playback-time-update', this.playbackTimeUpdate)
      this.$eventBus.$on('play-queue-item', this.playQueueItem)
      this.$eventBus.$on('play-item', this.playLibraryItem)
@@ -82,7 +94,7 @@
      this.$eventBus.$on('pause-item', this.pauseItem)
    },
    beforeDestroy() {
-@@ -561,6 +588,8 @@
+@@ -561,6 +589,8 @@
      this.$eventBus.$off('playback-time-update', this.playbackTimeUpdate)
      this.$eventBus.$off('play-queue-item', this.playQueueItem)
      this.$eventBus.$off('play-item', this.playLibraryItem)
@@ -91,6 +103,17 @@
      this.$eventBus.$off('pause-item', this.pauseItem)
    }
  }
+--- a/layouts/default.vue
++++ b/layouts/default.vue
+@@ -298,7 +298,7 @@
+           if (this.$store.state.streamIsPlaying) {
+             this.$toast.update('multiple-sessions', { content: `Another session is open for this item on device ${payload.deviceDescription}`, options: { timeout: 20000, type: 'warning', pauseOnFocusLoss: false } }, true)
+           } else {
+-            this.$eventBus.$emit('playback-time-update', payload.data.currentTime)
++            this.$eventBus.$emit('playback-time-update', payload.data.currentTime, payload.sessionId)
+           }
+         }
+       }
 --- a/nuxt.config.js
 +++ b/nuxt.config.js
 @@ -43,7 +43,7 @@
@@ -306,7 +329,7 @@
 +  const attempt = {
 +    opened: null,
 +    mediaFailed: false,
-+    closedPrevious: false,
++    closingSessionId: null,
 +    gestureDenied: false,
 +    superseded: false,
 +    interrupt: null,
@@ -337,9 +360,9 @@
 +        if (player.currentSessionId !== sessionId || player.progressSequence + 1 !== seq) abort('OUTCOME_UNCERTAIN')
 +        // The previous lease may emit its closed event before the HTTP response.
 +        // Detach its ID at dispatch so that event does not reset the new request.
++        attempt.closingSessionId = sessionId
 +        player.progressSequence = seq
 +        player.setSessionId(null)
-+        attempt.closedPrevious = true
 +      })
 +    },
 +    show() {
@@ -395,7 +418,7 @@
 +      handler.resetPlayer()
 +      hide()
 +    }
-+    if (attempt.closedPrevious && error?.code === 'ABORTED_BEFORE_COMMIT') abort('OPERATION_FAILED')
++    if (attempt.closingSessionId && error?.code === 'ABORTED_BEFORE_COMMIT') abort('OPERATION_FAILED')
 +    throw error
 +  } finally {
 +    if (handler.chiefPlayback === attempt) handler.chiefPlayback = null
