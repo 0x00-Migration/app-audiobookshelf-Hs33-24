@@ -99,7 +99,7 @@ async function prepareChiefBootstrap(clientRoot) {
   }
   const path = join(clientRoot, 'static/chief-actions.js')
   const source = renderChiefBootstrap(await readFile(path, 'utf8'), names, chiefError)
-  await writeFile(path, source)
+  await rm(path)
   return source
 }
 
@@ -115,24 +115,13 @@ function getPdfWorker(compilation) {
 }
 
 async function inlineChiefBootstrap(dist, parse, bootstrap) {
-  const actionBootstrap = '/chief-actions.js'
-  if (/<\/script/i.test(bootstrap) || await readFile(join(dist, actionBootstrap.slice(1)), 'utf8') !== bootstrap) {
-    throw new Error('Audiobookshelf generated action bootstrap differs from its manifest and error contract')
-  }
+  if (/<\/script/i.test(bootstrap)) throw new Error('Audiobookshelf action bootstrap contains a script end tag')
   const files = await readdir(dist, { recursive: true })
-  const tag = /<script\b[^>]*\bsrc="\/chief-actions\.js"[^>]*><\/script>/g
+  const charset = /<meta\b[^>]*\bcharset="utf-8"[^>]*>/i
   for (const relativePath of files.filter((file) => file.endsWith('.html'))) {
     const path = join(dist, relativePath)
     const source = await readFile(path, 'utf8')
-    const html = parse(source)
-    const head = html.querySelector('head')
-    const entry = html.querySelector('script')
-    if (entry?.getAttribute('src') !== actionBootstrap || entry.parentNode !== head ||
-        ['async', 'defer', 'type'].some((attribute) => entry.hasAttribute(attribute)) ||
-        [...source.matchAll(tag)].length !== 1) {
-      throw new Error(`Audiobookshelf ${relativePath} must load its action bootstrap first in the document head`)
-    }
-    const inline = source.replace(tag, () => `<script data-audiobookshelf-chief>${bootstrap}</script>`)
+    const inline = source.replace(charset, (tag) => `${tag}<script data-audiobookshelf-chief>${bootstrap}</script>`)
     const inlinePage = parse(inline)
     const first = inlinePage.querySelector('script')
     const referrer = inlinePage.querySelector('head meta[name="referrer"]')
@@ -142,7 +131,6 @@ async function inlineChiefBootstrap(dist, parse, bootstrap) {
     }
     await writeFile(path, inline)
   }
-  await rm(join(dist, actionBootstrap.slice(1)))
 }
 
 async function verifyDist(dist, parse, pdfWorker) {
