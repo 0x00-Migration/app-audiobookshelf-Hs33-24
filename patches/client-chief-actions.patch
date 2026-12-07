@@ -92,13 +92,14 @@
      this.$eventBus.$on('play-item', this.playLibraryItem)
 +    this.$eventBus.$on('chief-resume-book', this.resumeFromChief)
      this.$eventBus.$on('pause-item', this.pauseItem)
-+    this.$chiefActionsReady()
++    this.releaseChiefPlayer = this.$chiefReadiness?.mountPlayer()
    },
    beforeDestroy() {
-@@ -561,6 +590,8 @@
+@@ -561,6 +590,9 @@
      this.$eventBus.$off('playback-time-update', this.playbackTimeUpdate)
      this.$eventBus.$off('play-queue-item', this.playQueueItem)
      this.$eventBus.$off('play-item', this.playLibraryItem)
++    this.releaseChiefPlayer?.()
 +    this.$eventBus.$off('chief-resume-book', this.resumeFromChief)
 +    this.playerHandler.chiefPlayback?.supersede()
      this.$eventBus.$off('pause-item', this.pauseItem)
@@ -117,15 +118,37 @@
        }
 --- a/pages/login.vue
 +++ b/pages/login.vue
-@@ -318,8 +318,10 @@
-     if (localStorage.getItem('token')) {
-       if (await this.checkAuth()) return // if valid user no need to check status
-     }
+@@ -313,13 +313,24 @@
+   async mounted() {
+-    // Token passed as query parameter after successful oidc login
+-    if (this.$route.query?.accessToken) {
+-      localStorage.setItem('token', this.$route.query.accessToken)
+-    }
+-    if (localStorage.getItem('token')) {
+-      if (await this.checkAuth()) return // if valid user no need to check status
+-    }
 -
-+
-+    // The saved sign-in check is complete; this page requires interactive login.
-+    if (!this.$store.state.user.user) this.$chiefActionsReady()
-     this.checkStatus()
+-    this.checkStatus()
++    const settle = this.$chiefReadiness?.beginLogin()
++    this.settleChiefLogin = settle
++    let outcome = 'failed'
++    try {
++      // Token passed as query parameter after successful oidc login
++      if (this.$route.query?.accessToken) {
++        localStorage.setItem('token', this.$route.query.accessToken)
++      }
++      if (localStorage.getItem('token') && await this.checkAuth()) {
++        outcome = 'authenticated'
++        return // if valid user no need to check status
++      }
++      this.checkStatus()
++      outcome = 'anonymous'
++    } finally {
++      settle?.(outcome)
++    }
++  },
++  beforeDestroy() {
++    this.settleChiefLogin?.('left')
    }
  }
  </script>
@@ -469,23 +492,25 @@
      }
 --- /dev/null
 +++ b/plugins/chief-actions.client.js
-@@ -0,0 +1,13 @@
+@@ -0,0 +1,15 @@
 +import { makeChiefHandlers } from '@/utils/chiefActions'
++import { createChiefReadiness } from '@/utils/chiefReadiness'
 +
 +export default function ({ app, store, $axios }, inject) {
-+  const handlers = makeChiefHandlers($axios, store, app.$eventBus)
-+  const bind = () => document[Symbol.for('audiobookshelf.chiefActions')]?.(handlers)
-+  inject('chiefActionsReady', bind)
++  const attach = document[Symbol.for('audiobookshelf.chiefActions')]
++  if (!attach) return
 +
-+  // Public shares use a blank layout and never run the sign-in check.
-+  // Keep their actions available for the normal unauthenticated response.
-+  window.onNuxtReady(() => {
-+    if (app.router.currentRoute.name === 'share-slug') bind()
++  const readiness = createChiefReadiness(store)
++  inject('chiefReadiness', readiness)
++  window.onNuxtReady(() => readiness.observeRoute(window.$nuxt))
++  attach({
++    handlers: makeChiefHandlers($axios, store, app.$eventBus, readiness),
++    dispose: readiness.dispose
 +  })
 +}
 --- /dev/null
 +++ b/utils/chiefActions.js
-@@ -0,0 +1,301 @@
+@@ -0,0 +1,314 @@
 +const messages = Object.freeze({
 +  INVALID_ARGUMENT: 'The action arguments are invalid.',
 +  NOT_AUTHENTICATED: 'Sign in to Audiobookshelf before using this action.',
@@ -757,7 +782,11 @@
 +  return { itemId, currentTime }
 +}
 +
-+export function makeChiefHandlers(axios, store, eventBus) {
++export function chiefError(code) {
++  return { error: { code, message: messages[code] } }
++}
++
++export function makeChiefHandlers(axios, store, eventBus, readiness) {
 +  const operations = {
 +    find_books: findBooks,
 +    resume_book: resumeBook,
@@ -769,46 +798,177 @@
 +    try {
 +      const args = validations[name](input)
 +      if (signal.aborted) fail('ABORTED_BEFORE_COMMIT')
-+      session = actionSession(store, signal)
++      // Pin an already authenticated identity before any startup wait so logout
++      // or account replacement cannot replay an action under another account.
++      if (store.state.user.user?.id && store.getters['user/getToken']) session = actionSession(store, signal)
++      const invokingSession = session
++      await readiness?.waitForAuth(signal)
++      session ||= actionSession(store, signal)
 +      if (!session.current()) {
++        if (invokingSession) fail('NOT_AUTHENTICATED')
 +        await axios.$get('/status', {
 +          timeout: readTimeout, signal, progress: false,
 +          chiefDispatch() { if (signal.aborted) fail('ABORTED_BEFORE_COMMIT') }
 +        })
 +        fail('NOT_AUTHENTICATED')
 +      }
++      if (name === 'resume_book') await readiness?.waitForPlayer(signal, session)
++      session.beforeDispatch()
++      if (readiness) console.info('[abs-chief] dispatch')
 +      const output = await execute(args, actionTransport(axios, session, signal), session, signal, eventBus)
 +      return { ok: true, output }
 +    } catch (error) {
 +      const code = signal.aborted && error?.code === 'ERR_CANCELED' ? 'ABORTED_BEFORE_COMMIT' : classify(error)
-+      return { error: { code, message: messages[code] } }
++      return chiefError(code)
 +    } finally {
 +      session?.release()
 +    }
 +  }]))
 +}
 --- /dev/null
-+++ b/static/chief-actions.js
-@@ -0,0 +1,62 @@
-+(() => {
-+  const key = Symbol.for('audiobookshelf.chiefActions')
-+  if (document[key]) return
++++ b/utils/chiefReadiness.js
+@@ -0,0 +1,112 @@
++import { ChiefActionError } from './chiefActions'
 +
-+  const names = ['find_books', 'resume_book', 'update_book_metadata', 'create_collection_with_books']
-+  const waiting = new Set()
-+  const unregister = []
-+  let handlers
++export function createChiefReadiness(store) {
++  const waiters = new Set()
++  let readRoute = () => undefined
++  let stopWatchingRoute
++  let previousRoute
++  let login
++  let player
 +  let disposed = false
 +
-+  document[key] = (readyHandlers) => {
-+    if (disposed) return
-+    handlers = readyHandlers
-+    for (const finish of waiting) finish()
++  function changed() {
++    const currentRoute = readRoute()
++    if (previousRoute === 'login' && currentRoute !== 'login') login = undefined
++    previousRoute = currentRoute
++    for (const check of waiters) check()
 +  }
++
++  function wait(test, signal, watchIdentity = false) {
++    return new Promise((resolve) => {
++      let unsubscribe
++      const check = () => {
++        if (!disposed && !signal.aborted && !test()) return
++        unsubscribe?.()
++        waiters.delete(check)
++        signal.removeEventListener('abort', check)
++        resolve()
++      }
++      waiters.add(check)
++      signal.addEventListener('abort', check, { once: true })
++      if (watchIdentity) unsubscribe = store.subscribe(check)
++      check()
++    })
++  }
++
++  function checkAvailability(signal) {
++    if (signal.aborted) throw new ChiefActionError('ABORTED_BEFORE_COMMIT')
++    if (disposed || readRoute() === 'error') throw new ChiefActionError('NOT_READY')
++  }
++
++  return {
++    observeRoute(nuxt) {
++      if (disposed || stopWatchingRoute) return
++      readRoute = () => {
++        if (nuxt.nuxt.err) return 'error'
++        if (nuxt.$route.name === 'login') return 'login'
++        return nuxt.layoutName === 'default' ? 'protected' : 'other'
++      }
++      stopWatchingRoute = nuxt.$watch(readRoute, changed, { immediate: true })
++    },
++    beginLogin() {
++      const check = {}
++      login = check
++      console.info('[abs-chief] auth-check-started')
++      return (outcome) => {
++        if (login !== check || check.outcome) return
++        check.outcome = outcome
++        const labels = {
++          anonymous: '[abs-chief] auth-anonymous',
++          authenticated: '[abs-chief] auth-authenticated',
++          failed: '[abs-chief] auth-failed',
++          left: '[abs-chief] auth-route-left'
++        }
++        console.info(labels[outcome])
++        changed()
++      }
++    },
++    mountPlayer() {
++      const mounted = {}
++      player = mounted
++      console.info('[abs-chief] player-available')
++      changed()
++      return () => {
++        if (player !== mounted) return
++        player = undefined
++        changed()
++      }
++    },
++    async waitForAuth(signal) {
++      const authSettled = () => {
++        const route = readRoute()
++        return route && (route !== 'login' || login?.outcome)
++      }
++      checkAvailability(signal)
++      while (!authSettled()) {
++        await wait(authSettled, signal)
++        checkAvailability(signal)
++      }
++      if (readRoute() === 'login' && ['failed', 'left'].includes(login?.outcome)) throw new ChiefActionError('NOT_READY')
++      console.info('[abs-chief] auth-ready')
++    },
++    async waitForPlayer(signal, session) {
++      const playerSettled = () => {
++        const route = readRoute()
++        return (route === 'protected' && player) || route === 'other' || route === 'error' || !session.current()
++      }
++      checkAvailability(signal)
++      while (!playerSettled()) {
++        await wait(playerSettled, signal, true)
++        checkAvailability(signal)
++      }
++      session.requireIdentity()
++      if (readRoute() === 'other') throw new ChiefActionError('NOT_READY')
++    },
++    dispose() {
++      disposed = true
++      stopWatchingRoute?.()
++      stopWatchingRoute = undefined
++      changed()
++    }
++  }
++}
+--- /dev/null
++++ b/static/chief-actions.js
+@@ -0,0 +1,80 @@
++(() => {
++  const key = Symbol.for('audiobookshelf.chiefActions')
++  const started = Symbol.for('audiobookshelf.chiefActions.started')
++  if (document[started]) return
++  Object.defineProperty(document, started, { value: true })
++
++  const contract = __ABS_CHIEF_STARTUP_CONTRACT__
++  const waiting = new Set()
++  const unregister = []
++  let client
++  let disposed = false
++
++  Object.defineProperty(document, key, { configurable: true, value: (connection) => {
++    if (disposed || client || typeof connection?.dispose !== 'function' ||
++        !contract.names.every((name) => typeof connection.handlers?.[name] === 'function')) return
++    delete document[key]
++    client = connection
++    console.info('[abs-chief] client-attached')
++    for (const finish of waiting) finish()
++  } })
 +
 +  function dispose() {
 +    disposed = true
-+    handlers = undefined
++    delete document[key]
++    client?.dispose()
++    client = undefined
 +    window.removeEventListener('pagehide', onPageHide)
 +    for (const finish of waiting) finish()
 +    for (const remove of unregister.splice(0).reverse()) {
@@ -823,32 +983,43 @@
 +  function waitForClient(signal) {
 +    return new Promise((resolve) => {
 +      const finish = () => {
-+        clearTimeout(timeout)
 +        signal.removeEventListener('abort', finish)
 +        waiting.delete(finish)
 +        resolve()
 +      }
-+      const timeout = setTimeout(finish, 10000)
 +      waiting.add(finish)
 +      signal.addEventListener('abort', finish, { once: true })
 +    })
 +  }
 +
-+  // The host only waits ten seconds for registration. Register before loading
-+  // Nuxt and wait for its authenticated routes and player to mount per call.
++  // Registration has a host deadline. Once invoked, the host's AbortSignal
++  // remains authoritative while the application attaches and becomes ready.
 +  window.addEventListener('pagehide', onPageHide)
 +  import('acde:actions').then(({ actions }) => {
 +    if (disposed) return
-+    for (const name of names) {
++    for (const name of contract.names) {
 +      unregister.push(actions.handle(name, async (input, call) => {
-+        if (!handlers && !disposed && !call.signal.aborted) await waitForClient(call.signal)
-+        if (call.signal.aborted) return { error: { code: 'ABORTED_BEFORE_COMMIT', message: 'The action was cancelled before dispatch.' } }
-+        if (!handlers) return { error: { code: 'NOT_READY', message: 'The local Audiobookshelf service or player is not ready.' } }
-+        return handlers[name](input, call)
++        console.info('[abs-chief] invoked')
++        const signal = call?.signal
++        if (typeof signal?.aborted !== 'boolean' || typeof signal.addEventListener !== 'function' ||
++            typeof signal.removeEventListener !== 'function') return contract.errors.OPERATION_FAILED
++        if (!client && !disposed && !signal.aborted) await waitForClient(signal)
++        if (signal.aborted) return contract.errors.ABORTED_BEFORE_COMMIT
++        const handler = client?.handlers[name]
++        if (typeof handler !== 'function') return contract.errors.NOT_READY
++        try {
++          const result = await handler(input, call)
++          console.info(result.ok ? '[abs-chief] result-ok' : '[abs-chief] result-error')
++          return result
++        } catch {
++          console.info('[abs-chief] result-error')
++          return contract.errors.OPERATION_FAILED
++        }
 +      }))
 +    }
++    console.info('[abs-chief] host-registered')
 +  }).catch(() => {
 +    dispose()
-+    console.warn('Audiobookshelf host actions unavailable.')
++    console.warn('[abs-chief] registration-unavailable')
 +  })
 +})()

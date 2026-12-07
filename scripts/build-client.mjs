@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { cp, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, rmdir, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { basename, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const projectRoot = fileURLToPath(new URL('../', import.meta.url))
 const buildRoot = join(projectRoot, '.dopame-build')
@@ -81,6 +81,28 @@ async function requireAsset(dist, relativePath) {
   if (!asset?.isFile() || !asset.size) throw new Error(`Client generation did not produce ${relativePath}`)
 }
 
+export function renderChiefBootstrap(template, names, chiefError) {
+  const errors = Object.fromEntries(['ABORTED_BEFORE_COMMIT', 'NOT_READY', 'OPERATION_FAILED'].map((code) => [code, chiefError(code)]))
+  const placeholder = '__ABS_CHIEF_STARTUP_CONTRACT__'
+  if (template.split(placeholder).length !== 2) throw new Error('Expected one action bootstrap contract placeholder')
+  return template.replace(placeholder, JSON.stringify({ names, errors }))
+}
+
+async function prepareChiefBootstrap(clientRoot) {
+  const config = JSON.parse(await readFile(join(projectRoot, 'acde.config.jsonc'), 'utf8'))
+  const names = config.actions.map(({ name }) => name)
+  const { chiefError, makeChiefHandlers } = await import(pathToFileURL(join(clientRoot, 'utils/chiefActions.js')).href)
+  const implemented = Object.keys(makeChiefHandlers())
+  if (names.length !== implemented.length || new Set(names).size !== names.length ||
+      !implemented.every((name) => names.includes(name))) {
+    throw new Error('Audiobookshelf action declarations do not match the registered handlers')
+  }
+  const path = join(clientRoot, 'static/chief-actions.js')
+  const source = renderChiefBootstrap(await readFile(path, 'utf8'), names, chiefError)
+  await writeFile(path, source)
+  return source
+}
+
 function getPdfWorker(compilation) {
   // worker-loader builds the locked PDF.js worker separately from the app and its routes.
   const compilers = compilation.children.filter((child) => child.name === 'worker' &&
@@ -92,10 +114,11 @@ function getPdfWorker(compilation) {
   return { filename: files[0], size: assets[files[0]].size() }
 }
 
-async function verifyDist(dist, parse, pdfWorker) {
+async function verifyDist(dist, parse, pdfWorker, bootstrap) {
   const actionBootstrap = '/chief-actions.js'
+  const entryPages = ['index.html', '200.html', 'login/index.html', 'upload/index.html']
   await Promise.all([
-    'index.html', '200.html', 'login/index.html', 'upload/index.html', actionBootstrap.slice(1),
+    ...entryPages, actionBootstrap.slice(1),
     'favicon.ico', 'ios_icon.png', 'icon.svg', 'fonts/MaterialSymbolsRounded.woff2'
   ].map((asset) => requireAsset(dist, asset)))
 
@@ -104,7 +127,10 @@ async function verifyDist(dist, parse, pdfWorker) {
       page.querySelector('base')?.getAttribute('href') !== '/') {
     throw new Error('Generated Audiobookshelf index has an unexpected Nuxt shell or router base')
   }
-  for (const relativePath of ['index.html', '200.html', 'login/index.html']) {
+  if (await readFile(join(dist, actionBootstrap.slice(1)), 'utf8') !== bootstrap) {
+    throw new Error('Audiobookshelf generated action bootstrap differs from its manifest and error contract')
+  }
+  for (const relativePath of entryPages) {
     const html = relativePath === 'index.html' ? page : parse(await readFile(join(dist, relativePath), 'utf8'))
     const entry = html.querySelector('script[src]')
     if (entry?.getAttribute('src') !== actionBootstrap || entry.parentNode !== html.querySelector('head') ||
@@ -133,7 +159,7 @@ async function verifyDist(dist, parse, pdfWorker) {
   }
 }
 
-async function generateClient(clientRoot, dist, env) {
+async function generateClient(clientRoot, dist, env, bootstrap) {
   const cwd = process.cwd()
   const requireClient = createRequire(join(clientRoot, 'package.json'))
   let nuxt
@@ -175,7 +201,7 @@ async function generateClient(clientRoot, dist, env) {
     // The Nuxt CLI starts a listener before generation. Generator renders this SPA in process.
     const { errors } = await new Generator(nuxt, new Builder(nuxt)).generate()
     if (errors.length) throw new Error(`Nuxt failed to generate ${errors.length} page(s)`)
-    await verifyDist(dist, parse, pdfWorker)
+    await verifyDist(dist, parse, pdfWorker, bootstrap)
   } finally {
     try {
       await nuxt?.close()
@@ -226,8 +252,9 @@ async function buildClient() {
       NPM_CONFIG_USERCONFIG: userNpmConfig, NPM_CONFIG_GLOBALCONFIG: globalNpmConfig
     }
     await patchClient(clientRoot, env)
+    const bootstrap = await prepareChiefBootstrap(clientRoot)
     await installClient(clientRoot, cacheDir, env)
-    await generateClient(clientRoot, dist, env)
+    await generateClient(clientRoot, dist, env, bootstrap)
     await publish(dist, workDir)
     console.log('Generated Audiobookshelf SPA in .dopame-build/client/')
   } finally {
@@ -235,9 +262,11 @@ async function buildClient() {
   }
 }
 
-try {
-  await buildClient()
-} catch (error) {
-  console.error(`Audiobookshelf client build: ${error.message}`)
-  process.exitCode = 1
+if (import.meta.main) {
+  try {
+    await buildClient()
+  } catch (error) {
+    console.error(`Audiobookshelf client build: ${error.message}`)
+    process.exitCode = 1
+  }
 }

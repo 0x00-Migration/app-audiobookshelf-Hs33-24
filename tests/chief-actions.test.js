@@ -6,12 +6,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createContext, Script } from 'node:vm'
+import { renderChiefBootstrap } from '../scripts/build-client.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 let temp
 let actions
 let playback
 let axiosPlugin
+let createChiefReadiness
 
 beforeAll(async () => {
   temp = mkdtempSync(join(tmpdir(), 'abs-chief-tests-'))
@@ -22,6 +24,8 @@ beforeAll(async () => {
   }
   actions = await import(pathToFileURL(join(temp, 'utils/chiefActions.js')).href)
   playback = await import(pathToFileURL(join(temp, 'players/chiefPlayback.js')).href)
+  const readiness = await import(pathToFileURL(join(temp, 'utils/chiefReadiness.js')).href)
+  createChiefReadiness = readiness.createChiefReadiness
   axiosPlugin = (await import(pathToFileURL(join(temp, 'plugins/axios.js')).href)).default
 })
 
@@ -59,8 +63,9 @@ function fixture(resolve, beforeDispatch) {
     $post: (path, data, options) => send('POST', path, data, options)
   }
   const bus = new EventEmitter()
-  const handlers = actions.makeChiefHandlers(axios, store, { $emit: bus.emit.bind(bus) })
-  return { handlers, calls, replaceSession, bus, listeners }
+  const eventBus = { $emit: bus.emit.bind(bus) }
+  const handlers = actions.makeChiefHandlers(axios, store, eventBus)
+  return { handlers, calls, replaceSession, bus, listeners, axios, store, eventBus }
 }
 
 const run = (setup, action, input, controller = new AbortController()) => setup.handlers[action](input, { signal: controller.signal })
@@ -231,28 +236,41 @@ function startupFixture() {
   const window = new EventTarget()
   const document = {}
   const callbacks = new Map()
-  const activity = new Map()
+  const traces = []
   const registered = Promise.withResolvers()
   const loading = Promise.withResolvers()
-  const script = new Script(readFileSync(join(temp, 'static/chief-actions.js'), 'utf8'), {
+  const title = readFileSync(join(temp, 'static/chief-actions.js'), 'utf8')
+  const script = new Script(renderChiefBootstrap(title, names, actions.chiefError), {
     importModuleDynamically(specifier) {
       expect(specifier).toBe('acde:actions')
       return loading.promise
     }
   })
   const context = createContext({
-    document, window, Symbol, console,
-    setTimeout(finish, delay) {
-      expect(delay).toBe(10000)
-      const timer = Symbol()
-      activity.set(timer, finish)
-      return timer
-    },
-    clearTimeout(timer) { activity.delete(timer) }
+    document, window, Symbol,
+    console: { info: (...args) => traces.push(args), warn: (...args) => traces.push(args) }
   })
+  let routeCallback
+  let onReady
+  window.onNuxtReady = (callback) => { onReady = callback }
+  const nuxt = window.$nuxt = {
+    $route: { name: 'login' }, layoutName: 'blank', nuxt: { err: null },
+    $watch(read, changed, { immediate }) {
+      routeCallback = () => changed(read())
+      if (immediate) routeCallback()
+      return () => { routeCallback = undefined }
+    }
+  }
   return {
-    names, callbacks, activity, registered: registered.promise,
+    names, callbacks, traces, registered: registered.promise,
     start() { script.runInContext(context) },
+    attach() { return document[Symbol.for('audiobookshelf.chiefActions')] },
+    watchingRoute() { return Boolean(routeCallback) },
+    useRoute(name, layoutName, err = null) {
+      Object.assign(nuxt, { $route: { name }, layoutName, nuxt: { err } })
+      routeCallback?.()
+    },
+    mountRoot() { onReady?.() },
     loadHost() {
       loading.resolve({ actions: {
         handle(name, handler) {
@@ -263,117 +281,223 @@ function startupFixture() {
         }
       } })
     },
-    bind(handlers) { document[Symbol.for('audiobookshelf.chiefActions')](handlers) },
-    startNuxt(handlers) {
+    failHost() { loading.reject(Error('private host import details')) },
+    startNuxt(client) {
       const source = readFileSync(join(temp, 'plugins/chief-actions.client.js'), 'utf8')
-        .replace(/^import .*$/m, '')
+        .replace(/^import .*$/gm, '')
         .replace('export default function', 'return function')
-      const plugin = new Function('document', 'window', 'makeChiefHandlers', source)(document, window, () => handlers)
       const injected = {}
-      let onReady
-      window.onNuxtReady = (callback) => { onReady = callback }
-      const app = { router: { currentRoute: { name: 'login' } } }
-      plugin({ app }, (name, method) => { injected['$' + name] = method })
-      onReady?.()
+      const plugin = new Function('document', 'window', 'makeChiefHandlers', 'createChiefReadiness', source)
+      plugin(document, window, actions.makeChiefHandlers, createChiefReadiness)(
+        { app: { $eventBus: client.eventBus }, store: client.store, $axios: client.axios },
+        (name, method) => { injected['$' + name] = method }
+      )
       return injected
     },
     hide(persisted) { window.dispatchEvent(Object.assign(new Event('pagehide'), { persisted })) },
-    run(name, input, controller = new AbortController()) { return callbacks.get(name)(input, { signal: controller.signal }) },
-    expire() { for (const finish of activity.values()) finish() }
+    run(name, input, controller = new AbortController()) { return callbacks.get(name)(input, { signal: controller.signal }) }
   }
 }
 
-function mountedHook(file, scope = {}) {
+function stagedHook(file, name, scope = {}) {
   const source = readFileSync(join(temp, file), 'utf8')
-  const method = /^  ((?:async )?mounted\(\) \{[\s\S]*?^  \})/m.exec(source)
-  if (!method) throw new Error('Missing staged Vue mounted hook in ' + file)
-  return new Function(...Object.keys(scope), 'return ({' + method[1] + '}).mounted')(...Object.values(scope))
+  const method = new RegExp('^  ((?:async )?' + name + '\\(\\) \\{[\\s\\S]*?^  \\})', 'm').exec(source)
+  if (!method) throw new Error('Missing staged Vue hook ' + name + ' in ' + file)
+  return new Function(...Object.keys(scope), 'return ({' + method[1] + '}).' + name)(...Object.values(scope))
 }
 
-test('the first resume waits through Nuxt and saved login until the protected player installs its action listener', async () => {
-  const setup = startupFixture()
-  setup.start()
-  setup.start()
-  setup.hide(true)
-  setup.loadHost()
-  await setup.registered
-  expect([...setup.callbacks.keys()]).toEqual(setup.names)
-  const firstResume = setup.run('resume_book', { itemId: 'book' })
-  expect(setup.activity.size).toBe(1)
-  const listeners = new Set()
-  let calls = 0
-  const injected = setup.startNuxt({ resume_book(input, call) {
-    expect(call.signal.aborted).toBe(false)
-    expect(listeners.has('chief-resume-book')).toBe(true)
-    calls++
-    return { ok: true, output: { itemId: input.itemId, currentTime: 20.5 } }
-  } })
-  const auth = Promise.withResolvers()
-  const mountLogin = mountedHook('pages/login.vue', { localStorage: { getItem() { return 'test-token' } } })
-  const checking = mountLogin.call({
-    ...injected, $route: { query: {} }, checkAuth: () => auth.promise,
-    checkStatus() { throw Error('successful authorization should navigate to the protected layout') }
+function mountLogin(injected, checkAuth, token = null) {
+  const localStorage = { getItem() { return token } }
+  const login = { ...injected, $route: { query: {} }, checkAuth, checkStatus() {} }
+  return stagedHook('pages/login.vue', 'mounted', { localStorage }).call(login)
+}
+
+function mountPlayer(injected, client, onPlayback) {
+  const path = 'components/app/MediaPlayerContainer.vue'
+  const player = {
+    ...injected, playerHandler: {}, resumeFromChief: onPlayback,
+    $eventBus: {
+      $on(name, listener) { if (listener) client.bus.on(name, listener) },
+      $off(name, listener) { if (listener) client.bus.off(name, listener) }
+    }
+  }
+  stagedHook(path, 'mounted').call(player)
+  return () => stagedHook(path, 'beforeDestroy').call(player)
+}
+
+test('cold concurrent actions wait for saved login; only resume waits until the player listener is mounted', async () => {
+  const startup = startupFixture()
+  startup.start()
+  startup.start()
+  startup.loadHost()
+  await startup.registered
+  expect([...startup.callbacks.keys()]).toEqual(startup.names)
+  const resume = startup.run('resume_book', { itemId: 'book' })
+  const second = startup.run('resume_book', { itemId: 'book' })
+  const find = startup.run('find_books', { query: 'book' })
+  const metadata = startup.run('update_book_metadata', { itemId: 'book', title: 'Revised', authors: ['Author'] })
+  const collection = startup.run('create_collection_with_books', { libraryId: 'library-one', name: 'Collection', itemIds: ['book'] })
+  let edited = false
+  const savedCollection = { id: 'collection', libraryId: 'library-one', name: 'Collection', books: [book('book')] }
+  const client = fixture((method, path) => {
+    switch (path) {
+      case '/api/libraries': return { libraries: [] }
+      case '/api/items/book': return edited ? book('book', 'Revised', 'library-one', ['Author']) : book('book')
+      case '/api/items/book/media':
+        expect(method).toBe('PATCH')
+        edited = true
+        return {}
+      case '/api/collections':
+      case '/api/collections/collection': return savedCollection
+      default: throw Error('unexpected action request')
+    }
   })
-  expect(setup.activity.size).toBe(1)
-  expect(calls).toBe(0)
-  auth.resolve(true)
-  await checking
-  expect(setup.activity.size).toBe(1)
-  expect(calls).toBe(0)
-  mountedHook('components/app/MediaPlayerContainer.vue').call({
-    ...injected, $eventBus: { $on(name) { listeners.add(name) } }
+  client.replaceSession(null)
+  const attach = startup.attach()
+  const injected = startup.startNuxt(client)
+  expect(startup.attach()).toBeUndefined()
+  attach({ handlers: client.handlers, dispose() {} })
+  startup.start()
+  startup.mountRoot()
+
+  const authorization = Promise.withResolvers()
+  const login = mountLogin(injected, async () => {
+    await authorization.promise
+    client.replaceSession('reader')
+    return true
+  }, 'test-token')
+  await Promise.resolve()
+  expect(client.calls).toEqual([])
+  authorization.resolve()
+  await login
+  expect(await find).toMatchObject({ ok: true })
+  expect(await metadata).toMatchObject({ ok: true, output: { title: 'Revised', authors: ['Author'] } })
+  expect(await collection).toMatchObject({ ok: true, output: { collectionId: 'collection', itemIds: ['book'] } })
+  expect(client.calls.some((call) => call.params?.include === 'progress')).toBe(false)
+  let plays = 0
+  mountPlayer(injected, client, (_request, respond) => {
+    plays++
+    respond(Promise.resolve(20.5))
   })
-  expect(await firstResume).toEqual({ ok: true, output: { itemId: 'book', currentTime: 20.5 } })
-  expect(calls).toBe(1)
-  expect(setup.activity.size).toBe(0)
-  setup.hide(false)
-  expect(setup.callbacks.size).toBe(0)
+  await new Promise((resolve) => setImmediate(resolve))
+  expect(plays).toBe(0)
+  startup.useRoute('library-library', 'default')
+  expect(await resume).toEqual({ ok: true, output: { itemId: 'book', currentTime: 20.5 } })
+  expect(await second).toEqual({ ok: true, output: { itemId: 'book', currentTime: 20.5 } })
+  expect(plays).toBe(2)
+  expect(client.calls.filter((call) => call.params?.include === 'progress')).toHaveLength(2)
+  expect(startup.traces.filter(([line]) => line === '[abs-chief] host-registered')).toHaveLength(1)
+  expect(startup.traces.filter(([line]) => line === '[abs-chief] invoked')).toHaveLength(5)
+  expect(startup.traces.every((args) => args.length === 1 && /^\[abs-chief\] [a-z-]+$/.test(args[0]))).toBe(true)
 })
 
-test('an unsuccessful saved sign-in resolves the pending action as anonymous without waiting for interactive login', async () => {
-  const setup = startupFixture()
-  setup.start()
-  setup.loadHost()
-  await setup.registered
-  const firstResume = setup.run('resume_book', { itemId: 'book' })
+test('unresolved or rejected login drains only on host abort or an actual readiness outcome', async () => {
+  const startup = startupFixture()
+  startup.start()
+  startup.loadHost()
+  await startup.registered
   const client = fixture(() => ({ isInit: true }))
   client.replaceSession(null)
-  const injected = setup.startNuxt(client.handlers)
+  const injected = startup.startNuxt(client)
+  startup.mountRoot()
+  const cancellation = new AbortController()
+  const cancelled = startup.run('resume_book', { itemId: 'book' }, cancellation)
+  const firstResume = startup.run('resume_book', { itemId: 'book' })
   const auth = Promise.withResolvers()
-  const mountLogin = mountedHook('pages/login.vue', { localStorage: { getItem() { return 'test-token' } } })
-  const checking = mountLogin.call({
-    ...injected, $route: { query: {} }, $store: { state: { user: { user: null } } },
-    checkAuth: () => auth.promise, checkStatus() {}
-  })
+  const login = mountLogin(injected, () => auth.promise, 'test-token')
   expect(client.calls).toEqual([])
-  expect(setup.activity.size).toBe(1)
+  cancellation.abort()
+  expect((await cancelled).error.code).toBe('ABORTED_BEFORE_COMMIT')
   auth.resolve(false)
-  await checking
+  await login
   expect((await firstResume).error.code).toBe('NOT_AUTHENTICATED')
-  expect(client.calls.map((call) => call.path)).toEqual(['/status'])
-  expect(setup.activity.size).toBe(0)
+  expect(client.calls.map(({ path }) => path)).toEqual(['/status'])
+
+  const thrown = mountLogin(injected, () => { throw Error('saved sign-in failed') }, 'test-token')
+  await expect(thrown).rejects.toThrow('saved sign-in failed')
+  expect((await startup.run('resume_book', { itemId: 'book' })).error.code).toBe('NOT_READY')
+  expect(startup.traces).toContainEqual(['[abs-chief] result-error'])
 })
 
-test('cold calls cancelled, timed out, or unloaded before client readiness never dispatch', async () => {
-  const setup = startupFixture()
-  setup.start()
-  setup.loadHost()
-  await setup.registered
+test('server setup, public share, and error shells resolve with their applicable readiness outcome', async () => {
+  const startup = startupFixture()
+  startup.start()
+  startup.loadHost()
+  await startup.registered
+  const client = fixture(() => ({ isInit: false }))
+  client.replaceSession(null)
+  const injected = startup.startNuxt(client)
+  startup.mountRoot()
+  const initialSetup = startup.run('resume_book', { itemId: 'book' })
+  await mountLogin(injected, () => { throw Error('the setup screen has no token') })
+  expect((await initialSetup).error.code).toBe('NOT_AUTHENTICATED')
+  startup.useRoute('share-slug', 'blank')
+  expect((await startup.run('resume_book', { itemId: 'book' })).error.code).toBe('NOT_AUTHENTICATED')
+  client.replaceSession('reader')
+  expect((await startup.run('resume_book', { itemId: 'book' })).error.code).toBe('NOT_READY')
+  startup.useRoute(null, 'blank', { statusCode: 404 })
+  expect((await startup.run('find_books', { query: 'book' })).error.code).toBe('NOT_READY')
+  expect(client.calls.map(({ path }) => path)).toEqual(['/status', '/status'])
+})
+
+test('unmount deactivates the player and a pending resume cannot run after logout and re-login', async () => {
+  const startup = startupFixture()
+  startup.start()
+  startup.loadHost()
+  await startup.registered
+  const client = fixture(() => book('book'))
+  const injected = startup.startNuxt(client)
+  startup.useRoute('library-library', 'default')
+  startup.mountRoot()
+  let plays = 0
+  const onPlayback = (_request, respond) => { plays++; respond(Promise.resolve(20.5)) }
+  const unmount = mountPlayer(injected, client, onPlayback)
+  expect(await startup.run('resume_book', { itemId: 'book' })).toMatchObject({ ok: true })
+  unmount()
+  const pending = startup.run('resume_book', { itemId: 'book' })
+  await Promise.resolve()
+  expect(plays).toBe(1)
+  client.replaceSession(null)
+  client.replaceSession('reader')
+  const finish = mountPlayer(injected, client, onPlayback)
+  expect((await pending).error.code).toBe('NOT_AUTHENTICATED')
+  startup.hide(true)
+  expect(await startup.run('resume_book', { itemId: 'book' })).toMatchObject({ ok: true })
+  expect(plays).toBe(2)
+  finish()
+  const unloading = startup.run('resume_book', { itemId: 'book' })
+  startup.hide(false)
+  expect(startup.watchingRoute()).toBe(false)
+  startup.useRoute('login', 'blank')
+  expect((await unloading).error.code).toBe('NOT_READY')
+  expect(startup.callbacks.size).toBe(0)
+  expect(startup.attach()).toBeUndefined()
+  expect(client.listeners.size).toBe(0)
+})
+
+test('host cancellation, malformed signals, registration failure, and unload never dispatch through the head script', async () => {
+  const startup = startupFixture()
+  startup.start()
+  startup.loadHost()
+  await startup.registered
   const aborted = new AbortController()
-  const first = setup.run('resume_book', { itemId: 'book' }, aborted)
   aborted.abort()
-  expect((await first).error.code).toBe('ABORTED_BEFORE_COMMIT')
+  expect((await startup.run('resume_book', { itemId: 'book' }, aborted)).error.code).toBe('ABORTED_BEFORE_COMMIT')
+  const invoke = startup.callbacks.get('resume_book')
+  expect((await invoke({ itemId: 'book' }, {})).error.code).toBe('OPERATION_FAILED')
+  const pending = startup.run('resume_book', { itemId: 'book' })
+  startup.hide(false)
+  expect((await pending).error.code).toBe('NOT_READY')
+  expect(startup.attach()).toBeUndefined()
+  expect(startup.callbacks.size).toBe(0)
 
-  const second = setup.run('resume_book', { itemId: 'book' })
-  setup.expire()
-  expect((await second).error.code).toBe('NOT_READY')
-
-  const third = setup.run('resume_book', { itemId: 'book' })
-  setup.hide(false)
-  setup.bind({ resume_book() { throw Error('an unloaded action cannot run') } })
-  expect((await third).error.code).toBe('NOT_READY')
-  expect(setup.activity.size).toBe(0)
-  expect(setup.callbacks.size).toBe(0)
+  const rejected = startupFixture()
+  rejected.start()
+  rejected.failHost()
+  await new Promise((resolve) => setImmediate(resolve))
+  expect(rejected.attach()).toBeUndefined()
+  expect(rejected.callbacks.size).toBe(0)
+  expect(rejected.traces).toEqual([['[abs-chief] registration-unavailable']])
 
   const late = startupFixture()
   late.start()
