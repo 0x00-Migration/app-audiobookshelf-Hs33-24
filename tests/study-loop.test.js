@@ -6,17 +6,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { Sequelize } from 'sequelize'
+import { clientPatches } from '../scripts/build-client.mjs'
 import sqlite from '../src/sqlite-compat.cjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
-const clientPatches = [
-  'client-folders.patch',
-  'client-request-errors.patch',
-  'client-playback-progress.patch',
-  'client-desktop-tables.patch',
-  'client-desktop-layout.patch',
-  'client-study-loop.patch'
-]
 let temporary
 let PlayerHandler
 let LocalAudioPlayer
@@ -66,6 +59,7 @@ beforeAll(async () => {
   const vue = readFileSync(join(temporary, 'components/app/MediaPlayerContainer.vue'), 'utf8')
     .split('<script>')[1].split('</script>')[0]
     .replace(/^import PlayerHandler from '.+'$/m, 'const PlayerHandler = class {}')
+    .replace(/^import \{ runChiefPlayback \} from '.+'$/m, '')
   ;({ default: Container } = await import(`data:text/javascript;base64,${Buffer.from(vue).toString('base64')}`))
 
   // Load a private model class so its Sequelize association bindings do not
@@ -83,6 +77,25 @@ beforeAll(async () => {
 
 afterAll(() => {
   if (temporary) rmSync(temporary, { recursive: true, force: true })
+})
+
+test('an automatic A–B rewind leaves a chief attempt alone; a manual seek supersedes it', () => {
+  const f = integratedFixture()
+  let superseded = 0
+  f.handler.chiefPlayback = { supersede: () => { superseded++ } }
+  try {
+    expect(f.handler.startStudyLoop(8, 19)).toBeNull()
+    f.native.seeked(8)
+    f.native.clock(19.8)
+    expect(f.handler.pendingSeek?.study).toBe(true)
+    expect(superseded).toBe(0)
+
+    f.handler.seek(12)
+    expect(superseded).toBe(1)
+    expect(f.handler.studyLoop).toBeNull()
+  } finally {
+    f.dispose()
+  }
 })
 
 function fixture({ confirmed = 40, actual = confirmed, duration = 120, settings = {}, mediaType = 'book', finished = false } = {}) {

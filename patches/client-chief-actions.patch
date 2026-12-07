@@ -1,0 +1,1193 @@
+--- a/components/app/MediaPlayerContainer.vue
++++ b/components/app/MediaPlayerContainer.vue
+@@ -99,6 +99,7 @@
+ 
+ <script>
+ import PlayerHandler from '@/players/PlayerHandler'
++import { runChiefPlayback } from '@/players/chiefPlayback'
+ 
+ export default {
+   data() {
+@@ -375,8 +376,9 @@
+     seek(time) {
+       this.playerHandler.seek(time)
+     },
+-    playbackTimeUpdate(time) {
+-      // When updating progress from another session
++    playbackTimeUpdate(time, sessionId) {
++      // The server can send the prior lease's saved progress while the action is replacing it.
++      if (sessionId && sessionId === this.playerHandler.chiefPlayback?.closingSessionId) return
+       this.playerHandler.seek(time, false)
+     },
+     setCurrentTime(time) {
+@@ -409,6 +411,11 @@
+       this.showBookmarksModal = false
+     },
+     async closePlayer() {
++      const chief = this.playerHandler.chiefPlayback
++      if (chief) {
++        chief.supersede()
++        await chief.settled
++      }
+       if (await this.playerHandler.closePlayer()) this.$store.commit('setMediaPlaying', null)
+     },
+     mediaSessionPlay() {
+@@ -575,6 +582,11 @@
+       })
+     },
+     async playLibraryItem(payload) {
++      const chief = this.playerHandler.chiefPlayback
++      if (chief) {
++        chief.supersede()
++        await chief.settled
++      }
+       const libraryItemId = payload.libraryItemId
+       const episodeId = payload.episodeId || null
+ 
+@@ -593,19 +605,34 @@
+       })
+       if (!libraryItem) return
+ 
+-      this.$store.commit('setMediaPlaying', {
+-        libraryItem,
+-        episodeId,
+-        queueItems: payload.queueItems || []
+-      })
++      this.setPlayingItem(libraryItem, episodeId, payload.queueItems || [])
++      this.playerHandler.load(libraryItem, episodeId, true, this.currentPlaybackRate, payload.startTime)
++    },
++    setPlayingItem(libraryItem, episodeId, queueItems) {
++      this.$store.commit('setMediaPlaying', { libraryItem, episodeId, queueItems })
+       // Set cover aspect ratio for this item's library since the library may change
+       this.coverAspectRatio = this.$store.getters['libraries/getBookCoverAspectRatio']
+ 
+       this.$nextTick(() => {
+         if (this.$refs.audioPlayer) this.$refs.audioPlayer.checkUpdateChapterTrack()
+       })
+-
+-      this.playerHandler.load(libraryItem, episodeId, true, this.currentPlaybackRate, payload.startTime)
++    },
++    resumeFromChief(request, respond) {
++      const item = request.book
++      const metadata = item.media.metadata || {}
++      const queue = [{
++        libraryItemId: item.id,
++        libraryId: item.libraryId,
++        episodeId: null,
++        title: metadata.title,
++        subtitle: (metadata.authors || []).map((author) => author?.name).filter(Boolean).join(', '),
++        caption: '',
++        duration: item.media.duration || null,
++        coverPath: item.media.coverPath || null
++      }]
++      respond(runChiefPlayback(this.playerHandler, request, this.currentPlaybackRate,
++        () => this.setPlayingItem(item, null, queue),
++        () => this.$store.commit('setMediaPlaying', null)))
+     },
+     pauseItem() {
+       this.playerHandler.pause()
+@@ -632,7 +659,9 @@
+     this.$eventBus.$on('playback-time-update', this.playbackTimeUpdate)
+     this.$eventBus.$on('play-queue-item', this.playQueueItem)
+     this.$eventBus.$on('play-item', this.playLibraryItem)
++    this.$eventBus.$on('chief-resume-book', this.resumeFromChief)
+     this.$eventBus.$on('pause-item', this.pauseItem)
++    this.releaseChiefPlayer = this.$chiefReadiness?.mountPlayer()
+   },
+   beforeDestroy() {
+     this.removeBeforeClose?.()
+@@ -641,6 +670,9 @@
+     this.$eventBus.$off('playback-time-update', this.playbackTimeUpdate)
+     this.$eventBus.$off('play-queue-item', this.playQueueItem)
+     this.$eventBus.$off('play-item', this.playLibraryItem)
++    this.releaseChiefPlayer?.()
++    this.$eventBus.$off('chief-resume-book', this.resumeFromChief)
++    this.playerHandler.chiefPlayback?.supersede()
+     this.$eventBus.$off('pause-item', this.pauseItem)
+   }
+ }
+--- a/layouts/default.vue
++++ b/layouts/default.vue
+@@ -298,7 +298,7 @@
+           if (this.$store.state.streamIsPlaying) {
+             this.$toast.update('multiple-sessions', { content: `Another session is open for this item on device ${payload.deviceDescription}`, options: { timeout: 20000, type: 'warning', pauseOnFocusLoss: false } }, true)
+           } else {
+-            this.$eventBus.$emit('playback-time-update', payload.data.currentTime)
++            this.$eventBus.$emit('playback-time-update', payload.data.currentTime, payload.sessionId)
+           }
+         }
+       }
+--- a/pages/login.vue
++++ b/pages/login.vue
+@@ -9,7 +9,10 @@
+ 
+     <div class="relative z-10 w-full flex h-full items-center justify-center">
+       <div v-if="criticalError" class="w-full max-w-md rounded-sm border border-error/25 bg-error/10 p-4">
+-        <p class="text-center text-lg font-semibold">{{ criticalError === 'starting' ? 'The server is still starting. Reopen the app to retry.' : $strings.MessageServerCouldNotBeReached }}</p>
++        <p role="alert" class="text-center text-lg font-semibold">{{ criticalError === 'starting' ? 'The server is still starting.' : $strings.MessageServerCouldNotBeReached }}</p>
++        <div class="mt-3 flex justify-center">
++          <ui-btn type="button" :disabled="processing" color="bg-primary" @click="restoreSavedSession()">{{ processing ? 'Checking...' : 'Retry' }}</ui-btn>
++        </div>
+       </div>
+       <div v-else-if="showInitScreen" class="w-full max-w-lg px-4 md:px-8 pb-8 pt-4">
+         <p class="text-3xl text-white text-center mb-4">Initial Server Setup</p>
+@@ -223,11 +226,28 @@
+       }
+       this.processing = false
+     },
++    async restoreSavedSession(accessToken) {
++      if (this.processing) return
++      this.processing = true
++      const settle = this.$chiefReadiness?.beginLogin()
++      this.settleChiefLogin = settle
++      try {
++        let outcome = 'failed'
++        try {
++          if (accessToken) localStorage.setItem('token', accessToken)
++          outcome = await this.checkAuth()
++        } finally {
++          settle?.(outcome)
++        }
++        if (outcome === 'anonymous') await this.checkStatus()
++        else if (outcome === 'authenticated') this.criticalError = null
++      } finally {
++        this.processing = false
++      }
++    },
+     checkAuth() {
+       const token = localStorage.getItem('token')
+-      if (!token) return false
+-
+-      this.processing = true
++      if (!token) return 'anonymous'
+ 
+       this.$store.commit('user/setAccessToken', token)
+ 
+@@ -244,25 +264,26 @@
+             this.showNewAuthSystemMessage = true
+             // Admin user sees link to github discussion
+             this.showNewAuthSystemAdminMessage = res.user.type === 'admin' || res.user.type === 'root'
+-            return false
++            return 'anonymous'
+           }
+ 
+           this.setUser(res)
+-          return true
++          return 'authenticated'
+         })
+         .catch((error) => {
+-          console.error('Authorize error', error.response?.status ?? error.code)
+-          return false
+-        })
+-        .finally(() => {
+-          this.processing = false
++          const status = error?.response?.status
++          if (status === 401) return 'anonymous'
++
++          console.error('Authorize error', Number.isInteger(status) ? status : 'transport')
++          this.criticalError = error?.serverStarting === true ? 'starting' : 'unreachable'
++          return 'failed'
+         })
+     },
+     checkStatus() {
+-      this.processing = true
+-      this.$axios
++      return this.$axios
+         .$get('/status')
+         .then((data) => {
++          if (typeof data?.isInit !== 'boolean') throw new Error('Unexpected local status response.')
+           this.isInit = data.isInit
+           this.showInitScreen = !data.isInit
+           this.$setServerLanguageCode(data.language)
+@@ -273,13 +294,12 @@
+             this.authFormData = data.authFormData
+             this.updateLoginVisibility(data.authMethods || [])
+           }
++          this.criticalError = null
+         })
+         .catch((error) => {
+-          console.error('Status check failed', error.response?.status ?? error.code)
+-          this.criticalError = error.response?.status === 503 && error.response?.data?.ready === false ? 'starting' : 'unreachable'
+-        })
+-        .finally(() => {
+-          this.processing = false
++          const status = error?.response?.status
++          console.error('Status check failed', Number.isInteger(status) ? status : 'transport')
++          this.criticalError = error?.serverStarting === true ? 'starting' : 'unreachable'
+         })
+     },
+     updateLoginVisibility(authMethods) {
+@@ -310,16 +330,12 @@
+       }
+     }
+   },
+-  async mounted() {
+-    // Token passed as query parameter after successful oidc login
+-    if (this.$route.query?.accessToken) {
+-      localStorage.setItem('token', this.$route.query.accessToken)
+-    }
+-    if (localStorage.getItem('token')) {
+-      if (await this.checkAuth()) return // if valid user no need to check status
+-    }
+-
+-    this.checkStatus()
++  mounted() {
++    // Token passed as query parameter after successful oidc login.
++    return this.restoreSavedSession(this.$route.query?.accessToken)
++  },
++  beforeDestroy() {
++    this.settleChiefLogin?.('left')
+   }
+ }
+ </script>
+--- a/nuxt.config.js
++++ b/nuxt.config.js
+@@ -27,7 +27,13 @@
+     htmlAttrs: {
+       lang: 'en'
+     },
+-    meta: [{ charset: 'utf-8' }, { name: 'viewport', content: 'width=device-width, initial-scale=1' }, { hid: 'description', name: 'description', content: '' }, { hid: 'robots', name: 'robots', content: 'noindex' }],
++    meta: [
++      { charset: 'utf-8' },
++      { name: 'viewport', content: 'width=device-width, initial-scale=1' },
++      { hid: 'description', name: 'description', content: '' },
++      { hid: 'robots', name: 'robots', content: 'noindex' },
++      { name: 'referrer', content: 'no-referrer' }
++    ],
+     script: [],
+     link: [
+       { rel: 'icon', type: 'image/x-icon', href: routerBasePath + '/favicon.ico' },
+@@ -43,7 +49,7 @@
+   css: ['@/assets/tailwind.css', '@/assets/app.css'],
+ 
+   // Plugins to run before rendering page: https://go.nuxtjs.dev/config-plugins
+-  plugins: ['@/plugins/constants.js', '@/plugins/init.client.js', '@/plugins/axios.js', '@/plugins/toast.js', '@/plugins/utils.js', '@/plugins/i18n.js'],
++  plugins: ['@/plugins/constants.js', '@/plugins/init.client.js', '@/plugins/axios.js', '@/plugins/chief-actions.client.js', '@/plugins/toast.js', '@/plugins/utils.js', '@/plugins/i18n.js'],
+ 
+   // Auto import components: https://go.nuxtjs.dev/config-components
+   components: true,
+--- a/players/LocalAudioPlayer.js
++++ b/players/LocalAudioPlayer.js
+@@ -319,7 +319,12 @@
+ 
+   play() {
+     this.playWhenReady = true
+-    if (this.player) this.player.play()
++    const audio = this.player
++    if (!audio) return
++    const source = audio.src
++    audio.play()?.catch((error) => {
++      if (this.player === audio && audio.src === source && error?.name === 'NotAllowedError') this.emit('playDenied')
++    })
+   }
+ 
+   pause() {
+--- a/players/PlayerHandler.js
++++ b/players/PlayerHandler.js
+@@ -177,7 +177,7 @@
+     this.ctx.$store.commit('setPlaybackSessionId', sessionId)
+   }
+ 
+-  load(libraryItem, episodeId, playWhenReady, playbackRate, startTimeOverride = undefined) {
++  load(libraryItem, episodeId, playWhenReady, playbackRate, startTimeOverride = undefined, chief) {
+     this.libraryItem = libraryItem
+ 
+     this.episodeId = episodeId
+@@ -186,11 +186,11 @@
+ 
+     this.startTimeOverride = startTimeOverride == null || isNaN(startTimeOverride) ? undefined : Number(startTimeOverride)
+ 
+-    if (!this.player) this.switchPlayer(playWhenReady)
+-    else this.prepare()
+-  }
+-
+-  switchPlayer(playWhenReady) {
++    if (!this.player) return this.switchPlayer(playWhenReady, chief)
++    return this.prepare(false, chief)
++  }
++
++  switchPlayer(playWhenReady, chief) {
+     this.cancelStudyLoop()
+     if (this.pendingSeek?.study) this.clearPendingSeek()
+     if (this.isCasting && !(this.player instanceof CastPlayer)) {
+@@ -209,7 +209,7 @@
+       if (this.libraryItem) {
+         // libraryItem was already loaded - prepare for cast
+         this.playWhenReady = playWhenReady
+-        this.prepare()
++        return this.prepare(false, chief)
+       }
+     } else if (!this.isCasting && !(this.player instanceof LocalAudioPlayer)) {
+       console.log('[PlayerHandler] Switching to local player')
+@@ -228,7 +228,7 @@
+       if (this.libraryItem) {
+         // libraryItem was already loaded - prepare for local play
+         this.playWhenReady = playWhenReady
+-        this.prepare()
++        return this.prepare(false, chief)
+       }
+     }
+   }
+@@ -245,11 +245,19 @@
+     on('studyseeked', this.finishStudySeek)
+     on('buffertimeUpdate', this.playerBufferTimeUpdate)
+     on('error', this.playerError)
++    on('playDenied', () => {
++      const attempt = this.chiefPlayback
++      if (attempt?.opened && attempt.opened.id === this.currentSessionId) attempt.gestureDenied = true
++    })
+     on('finished', this.playerFinished)
+   }
+ 
+   playerError() {
+     this.cancelStudyLoop(true)
++    if (this.chiefPlayback) {
++      this.chiefPlayback.mediaFailed = true
++      return
++    }
+     // Switch to HLS stream on error
+     if (!this.isCasting && this.player instanceof LocalAudioPlayer) {
+       console.log(`[PlayerHandler] Audio player error switching to HLS stream`)
+@@ -339,13 +347,14 @@
+     return deviceId
+   }
+ 
+-  async prepare(forceTranscode = false) {
++  async prepare(forceTranscode = false, chief) {
+     const generation = ++this.prepareGeneration
+     const oldSessionId = this.currentSessionId
+     this.cancelStudyLoop()
+     if (this.studyProgressFloor !== null) this.stopPlayInterval()
+     if (oldSessionId && !this.sessionExpired) await this.sendCloseSession()
+     if (generation !== this.prepareGeneration) return
++    if (chief) chief.ensureCurrent()
+     this.setSessionId(null)
+     this.stopPlayInterval()
+     clearInterval(this.heartbeatInterval)
+@@ -363,6 +372,16 @@
+     }
+ 
+     const path = this.episodeId ? `/api/items/${this.libraryItem.id}/play/${this.episodeId}` : `/api/items/${this.libraryItem.id}/play`
++    if (chief) {
++      // The request may have opened a lease even if a cancellation arrives before the response.
++      const session = await chief.start(path, payload, chief.remaining())
++      chief.opened = session
++      chief.ensureCurrent()
++      if (generation !== this.prepareGeneration) return
++      chief.show()
++      this.prepareSession(session)
++      return session
++    }
+     const session = await this.ctx.$axios.$post(path, payload).catch(() => {
+       console.error('Failed to start stream')
+     })
+@@ -576,7 +595,10 @@
+   }
+ 
+   play() {
++    const chief = this.chiefPlayback
++    chief?.supersede()
+     if (!this.player) return
++    if (chief && this.sessionExpired) return chief.settled.then(() => this.play())
+     if (this.sessionExpired) {
+       this.startTimeOverride = undefined
+       this.playWhenReady = true
+@@ -587,6 +609,7 @@
+   }
+ 
+   pause() {
++    this.chiefPlayback?.supersede()
+     if (this.pendingSeek?.study) this.sendProgressSync(this.getCurrentTime())
+     if (this.player) this.player.pause()
+   }
+@@ -627,6 +650,7 @@
+   }
+ 
+   seek(time, shouldSync = true, studyLoop = null) {
++    if (!studyLoop) this.chiefPlayback?.supersede()
+     if (this.closePending || !this.player || !Number.isFinite(time) || time < 0) return
+     if (studyLoop) {
+       if (studyLoop !== this.studyLoop || this.pendingSeek || !this.playerPlaying) return
+--- /dev/null
++++ b/players/chiefPlayback.js
+@@ -0,0 +1,158 @@
++import { ChiefActionError } from '../utils/chiefActions'
++
++const abort = (code) => { throw new ChiefActionError(code) }
++const sessionIdPattern = /^[A-Za-z0-9_-]{1,64}$/
++const validSessionId = (value) => typeof value === 'string' && sessionIdPattern.test(value)
++
++function waitForAdvancingAudio(handler, request, attempt) {
++  const player = handler.player
++  const audio = player?.player
++  if (attempt.gestureDenied) abort('GESTURE_REQUIRED')
++  if (!audio?.addEventListener || !player?.on || attempt.mediaFailed) abort('OPERATION_FAILED')
++  return new Promise((resolve, reject) => {
++    let firstTime
++    const finish = (error, time) => {
++      clearTimeout(timer)
++      audio.removeEventListener('timeupdate', observe)
++      audio.removeEventListener('playing', observe)
++      audio.removeEventListener('error', failed)
++      player.removeListener('playDenied', denied)
++      request.signal.removeEventListener('abort', cancelled)
++      attempt.interrupt = null
++      if (error) reject(error)
++      else resolve(time)
++    }
++    const cancelled = () => finish(new ChiefActionError('ABORTED_BEFORE_COMMIT'))
++    const failed = () => finish(new ChiefActionError('OPERATION_FAILED'))
++    const denied = () => finish(new ChiefActionError('GESTURE_REQUIRED'))
++    function observe() {
++      try {
++        attempt.ensureCurrent()
++        if (handler.currentSessionId !== attempt.opened.id || handler.player !== player || attempt.mediaFailed) return failed()
++        if (!handler.mediaReady || audio.paused || audio.seeking || audio.ended || handler.pendingSeek) return
++        const time = player.getCurrentTime()
++        if (!Number.isFinite(time) || time < 0) return
++        if (firstTime === undefined) {
++          // The server provided the saved start for this session. A seek or jump
++          // off that position cannot count as playback of it.
++          if (Math.abs(time - attempt.opened.currentTime) <= 2) firstTime = time
++        } else if (time > firstTime && time >= attempt.opened.currentTime) {
++          finish(null, time)
++        }
++      } catch (error) {
++        finish(error)
++      }
++    }
++    const timer = setTimeout(() => finish(new ChiefActionError('PLAYBACK_TIMEOUT')), attempt.remaining())
++    attempt.interrupt = cancelled
++    audio.addEventListener('timeupdate', observe)
++    audio.addEventListener('playing', observe)
++    audio.addEventListener('error', failed)
++    player.on('playDenied', denied)
++    request.signal.addEventListener('abort', cancelled, { once: true })
++    observe()
++  })
++}
++
++export async function runChiefPlayback(handler, request, rate, show, hide) {
++  if (handler.chiefPlayback || handler.isCasting || handler.closePending) abort('NOT_READY')
++  const deadline = performance.now() + request.playbackTimeout
++  const attempt = {
++    opened: null,
++    mediaFailed: false,
++    closingSessionId: null,
++    gestureDenied: false,
++    superseded: false,
++    interrupt: null,
++    remaining: () => Math.max(1, Math.ceil(deadline - performance.now())),
++    ensureCurrent() {
++      request.session.beforeDispatch()
++      if (attempt.superseded) abort('ABORTED_BEFORE_COMMIT')
++      if (performance.now() >= deadline) abort('PLAYBACK_TIMEOUT')
++    },
++    start(path, payload, timeout) {
++      attempt.ensureCurrent()
++      return request.start(path, payload, timeout, attempt.ensureCurrent)
++    },
++    async closeExisting(player) {
++      if (!player.currentSessionId || player.sessionExpired) return
++      const sessionId = player.currentSessionId
++      const currentTime = player.getCurrentTime()
++      const seq = player.progressSequence + 1
++      if (!validSessionId(sessionId) || !Number.isFinite(currentTime) || currentTime < 0 ||
++          !Number.isSafeInteger(player.progressEpoch) || !Number.isSafeInteger(seq) || seq < 1) abort('OUTCOME_UNCERTAIN')
++      await request.close(sessionId, {
++        currentTime,
++        timeListened: Math.max(0, Math.floor(player.listeningTimeSinceSync)),
++        epoch: player.progressEpoch,
++        seq
++      }, () => {
++        attempt.ensureCurrent()
++        if (player.currentSessionId !== sessionId || player.progressSequence + 1 !== seq) abort('OUTCOME_UNCERTAIN')
++        // The previous lease may emit its closed event before the HTTP response.
++        // Detach its ID at dispatch so that event does not reset the new request.
++        attempt.closingSessionId = sessionId
++        player.progressSequence = seq
++        player.setSessionId(null)
++      })
++    },
++    show() {
++      if (!validSessionId(attempt.opened?.id) || !Number.isSafeInteger(attempt.opened.progressEpoch) ||
++          !Number.isFinite(attempt.opened.currentTime) || attempt.opened.currentTime < 0) abort('OUTCOME_UNCERTAIN')
++      show()
++    },
++    supersede() {
++      attempt.superseded = true
++      attempt.interrupt?.()
++    }
++  }
++  handler.chiefPlayback = attempt
++  let settle
++  attempt.settled = new Promise((resolve) => { settle = resolve })
++  try {
++    attempt.ensureCurrent()
++    await attempt.closeExisting(handler)
++    attempt.ensureCurrent()
++    const opened = await handler.load(request.book, null, true, rate, undefined, attempt)
++    if (!opened) abort(attempt.superseded || request.signal.aborted ? 'ABORTED_BEFORE_COMMIT' : 'OPERATION_FAILED')
++    if (!validSessionId(opened.id) || !Number.isFinite(opened.currentTime) || opened.currentTime < 0 || !Number.isSafeInteger(opened.progressEpoch)) abort('OUTCOME_UNCERTAIN')
++    return await waitForAdvancingAudio(handler, request, attempt)
++  } catch (error) {
++    const opened = attempt.opened
++    const stillCurrent = handler.chiefPlayback === attempt
++    const locallyOwned = stillCurrent && opened?.id && handler.currentSessionId === opened.id
++    if (opened && !attempt.superseded) {
++      const currentTime = locallyOwned && handler.mediaReady ? handler.getCurrentTime() : opened.currentTime
++      const timeListened = locallyOwned ? Math.max(0, Math.floor(handler.listeningTimeSinceSync)) : 0
++      const seq = locallyOwned ? ++handler.progressSequence : 1
++      if (locallyOwned) {
++        handler.player?.pause()
++        handler.resetPlayer()
++        hide()
++      } else if (stillCurrent && !handler.currentSessionId) {
++        handler.resetPlayer()
++        hide()
++      }
++      if (!validSessionId(opened.id) || !Number.isFinite(currentTime) || !Number.isSafeInteger(opened.progressEpoch)) abort('OUTCOME_UNCERTAIN')
++      await request.close(opened.id, { currentTime, timeListened, epoch: opened.progressEpoch, seq })
++      if (error?.code === 'ABORTED_BEFORE_COMMIT') abort('OPERATION_FAILED')
++    } else if (opened && attempt.superseded) {
++      // A newer manual operation may adopt a locally active player. Close only
++      // the lease that was returned without being attached to any player.
++      if (!locallyOwned) {
++        if (!validSessionId(opened.id) || !Number.isFinite(opened.currentTime) ||
++            !Number.isSafeInteger(opened.progressEpoch)) abort('OUTCOME_UNCERTAIN')
++        await request.close(opened.id, { currentTime: opened.currentTime, timeListened: 0, epoch: opened.progressEpoch, seq: 1 })
++      }
++      abort('OPERATION_FAILED')
++    } else if (stillCurrent && !attempt.superseded && !handler.currentSessionId) {
++      handler.resetPlayer()
++      hide()
++    }
++    if (attempt.closingSessionId && error?.code === 'ABORTED_BEFORE_COMMIT') abort('OPERATION_FAILED')
++    throw error
++  } finally {
++    if (handler.chiefPlayback === attempt) handler.chiefPlayback = null
++    settle()
++  }
++}
+--- a/plugins/axios.js
++++ b/plugins/axios.js
+@@ -28,14 +28,19 @@
+   const uploadMessage = error?.config?.url === '/api/upload' ? uploadResponseMessages[status] : null
+   const safeMessage = uploadMessage || safeResponseMessages[status] ||
+     'The local server could not complete the request.'
+-  return Object.assign(new Error(safeMessage), { response: { status, data: safeMessage } })
++  const serverStarting = status === 503 && (error.serverStarting === true || error.response.data?.ready === false)
++  return Object.assign(new Error(safeMessage), { response: { status, data: safeMessage }, serverStarting })
++}
++
++function isStartupRequest({ method, url } = {}) {
++  return (method === 'get' && url === '/status') ||
++    (method === 'post' && (url === '/api/authorize' || url === '/auth/refresh'))
+ }
+ 
+ export default function ({ $axios, store, $root, app }) {
+   // Track if we're currently refreshing to prevent multiple refresh attempts
+   let isRefreshing = false
+   let failedQueue = []
+-  let startupRetryUntil = 0
+ 
+   const processQueue = (error, token = null) => {
+     failedQueue.forEach(({ resolve, reject }) => {
+@@ -87,6 +92,8 @@
+   }
+ 
+   $axios.onRequest((config) => {
++    config.chiefDispatch?.()
++    if (!config.chiefDispatch && isStartupRequest(config)) config.startupRetryUntil ??= Date.now() + 30_000
+     if (!config.url) {
+       console.error('Axios request missing URL')
+       return config
+@@ -118,24 +125,19 @@
+     const safeError = publicRequestError(error)
+     if (safeError.__CANCEL__) throw safeError
+     const code = safeError.response?.status
++    if (originalRequest?.chiefDispatch) throw safeError
+     if (code === 409 && progressMutation(originalRequest) && error.response?.data?.progressSnapshot) {
+       store.commit('user/observeProgressSnapshot', error.response.data.progressSnapshot)
+     }
+ 
+     // The local backend can serve the SPA while it initializes its database.
+-    const { method, url } = originalRequest || {}
+-    const startupRequest = (method === 'get' && url === '/status') ||
+-      (method === 'post' && (url === '/api/authorize' || url === '/auth/refresh'))
+-    if (startupRequest && code === 503 && error.response.data?.ready === false) {
+-      const seconds = Number(error.response.headers?.['retry-after'])
+-      if (Number.isInteger(seconds) && seconds >= 1 && seconds <= 5) {
+-        const now = Date.now()
+-        const delay = seconds * 1000
+-        if (!startupRetryUntil) startupRetryUntil = now + 30 * 1000
+-        if (now + delay <= startupRetryUntil) {
+-          await new Promise((resolve) => setTimeout(resolve, delay))
+-          return $axios(originalRequest)
+-        }
++    if (isStartupRequest(originalRequest) && safeError.serverStarting) {
++      const seconds = Number(error.response?.headers?.['retry-after'])
++      const deadline = originalRequest.startupRetryUntil
++      const delay = seconds * 1000
++      if (Number.isInteger(seconds) && seconds >= 1 && seconds <= 5 && Date.now() + delay <= deadline) {
++        await new Promise((resolve) => setTimeout(resolve, delay))
++        if (Date.now() <= deadline) return $axios(originalRequest)
+       }
+     }
+ 
+@@ -172,7 +174,7 @@
+       try {
+         // Attempt to refresh the token
+         // Updates store if successful, otherwise clears store and throw error
+-        const newAccessToken = await store.dispatch('user/refreshToken')
++        const newAccessToken = await store.dispatch('user/refreshToken', originalRequest.startupRetryUntil)
+         if (!newAccessToken) {
+           throw safeError
+         }
+--- a/store/user.js
++++ b/store/user.js
+@@ -174,9 +174,9 @@
+       console.error('Failed to load userSettings from local storage', error)
+     }
+   },
+-  refreshToken({ state, commit }) {
++  refreshToken({ state, commit }, startupRetryUntil) {
+     return this.$axios
+-      .$post('/auth/refresh')
++      .$post('/auth/refresh', null, { startupRetryUntil })
+       .then(async (response) => {
+         const newAccessToken = response.user.accessToken
+         commit('setAccessToken', newAccessToken)
+--- /dev/null
++++ b/plugins/chief-actions.client.js
+@@ -0,0 +1,15 @@
++import { makeChiefHandlers } from '@/utils/chiefActions'
++import { createChiefReadiness } from '@/utils/chiefReadiness'
++
++export default function ({ app, store, $axios }, inject) {
++  const attach = document[Symbol.for('audiobookshelf.chiefActions')]
++  if (!attach) return
++
++  const readiness = createChiefReadiness(store)
++  inject('chiefReadiness', readiness)
++  window.onNuxtReady(() => readiness.observeRoute(window.$nuxt))
++  attach({
++    handlers: makeChiefHandlers($axios, store, app.$eventBus, readiness),
++    dispose: readiness.dispose
++  })
++}
+--- /dev/null
++++ b/utils/chiefActions.js
+@@ -0,0 +1,314 @@
++const messages = Object.freeze({
++  INVALID_ARGUMENT: 'The action arguments are invalid.',
++  NOT_AUTHENTICATED: 'Sign in to Audiobookshelf before using this action.',
++  NOT_READY: 'The local Audiobookshelf service or player is not ready.',
++  FORBIDDEN_OR_NOT_FOUND: 'The requested library, audiobook, or collection is unavailable to this account.',
++  ALREADY_FINISHED: 'This audiobook is marked finished. Use the player to listen again.',
++  GESTURE_REQUIRED: 'Use the player to start playback with a direct gesture.',
++  PLAYBACK_TIMEOUT: 'The audiobook did not start advancing within ten seconds.',
++  ABORTED_BEFORE_COMMIT: 'The requested change or playback start was cancelled before dispatch.',
++  OUTCOME_UNCERTAIN: 'The outcome could not be confirmed. Check Audiobookshelf before retrying.',
++  OPERATION_FAILED: 'Audiobookshelf could not complete the action.'
++})
++
++const maxResults = 20
++const idPattern = /^[A-Za-z0-9_-]{1,64}$/
++const controls = /[\u0000-\u001f\u007f]/
++const readTimeout = 5000
++const playbackTimeout = 10000
++
++export class ChiefActionError extends Error {
++  constructor(code) {
++    super(messages[code])
++    this.code = code
++  }
++}
++
++const fail = (code) => { throw new ChiefActionError(code) }
++const validId = (value) => typeof value === 'string' && idPattern.test(value)
++const segment = (id) => encodeURIComponent(id)
++const itemPath = (id) => `/api/items/${segment(id)}`
++
++function fields(input, required, optional = []) {
++  if (!input || typeof input !== 'object' || Array.isArray(input) ||
++      !required.every((key) => Object.prototype.hasOwnProperty.call(input, key)) ||
++      Object.keys(input).some((key) => !required.includes(key) && !optional.includes(key))) fail('INVALID_ARGUMENT')
++}
++
++function id(value) {
++  if (!validId(value)) fail('INVALID_ARGUMENT')
++  return value
++}
++
++function inputText(value, limit) {
++  if (typeof value !== 'string' || controls.test(value) || [...value].length > limit || !value.trim()) fail('INVALID_ARGUMENT')
++  return value.trim()
++}
++
++function outputText(value, limit) {
++  if (typeof value !== 'string') return ''
++  const text = value.replace(/[\u0000-\u001f\u007f]/g, ' ').trim()
++  return [...text].slice(0, limit).join('').trimEnd()
++}
++
++function inputAuthors(value) {
++  if (!Array.isArray(value) || value.length < 1 || value.length > 20) fail('INVALID_ARGUMENT')
++  const names = new Map()
++  for (const author of value) {
++    const name = inputText(author, 100)
++    const key = name.toLowerCase()
++    if (!names.has(key)) names.set(key, name)
++  }
++  return [...names.values()]
++}
++
++function rawAuthors(book) {
++  return book.media?.metadata?.authors
++}
++
++function reportedAuthors(book) {
++  const authors = rawAuthors(book)
++  if (!Array.isArray(authors)) return []
++  return authors.map((author) => outputText(author?.name, 100)).filter(Boolean).slice(0, 20)
++}
++
++const validations = {
++  find_books(input) {
++    fields(input, ['query'], ['libraryName'])
++    return {
++      query: inputText(input.query, 120),
++      libraryName: Object.prototype.hasOwnProperty.call(input, 'libraryName') ? inputText(input.libraryName, 120) : null
++    }
++  },
++  resume_book(input) {
++    fields(input, ['itemId'])
++    return { itemId: id(input.itemId) }
++  },
++  update_book_metadata(input) {
++    fields(input, ['itemId', 'title', 'authors'])
++    return { itemId: id(input.itemId), title: inputText(input.title, 160), authors: inputAuthors(input.authors) }
++  },
++  create_collection_with_books(input) {
++    fields(input, ['libraryId', 'name', 'itemIds'])
++    if (!Array.isArray(input.itemIds) || input.itemIds.length < 1 || input.itemIds.length > 50) fail('INVALID_ARGUMENT')
++    return { libraryId: id(input.libraryId), name: inputText(input.name, 160), itemIds: [...new Set([...input.itemIds].map(id))] }
++  }
++}
++
++function classify(error) {
++  if (error instanceof ChiefActionError) return error.code
++  switch (error?.response?.status) {
++    case 401: return 'NOT_AUTHENTICATED'
++    case 403:
++    case 404: return 'FORBIDDEN_OR_NOT_FOUND'
++    case 503: return 'NOT_READY'
++    default: return 'OPERATION_FAILED'
++  }
++}
++
++function actionSession(store, signal) {
++  const userId = store.state.user.user?.id
++  let active = Boolean(userId && store.getters['user/getToken'])
++  const current = () => active && store.state.user.user?.id === userId && Boolean(store.getters['user/getToken'])
++  const unsubscribe = store.subscribe(() => { if (!current()) active = false })
++  return {
++    current,
++    requireIdentity() { if (!current()) fail('NOT_AUTHENTICATED') },
++    beforeDispatch() {
++      if (!current()) fail('NOT_AUTHENTICATED')
++      if (signal.aborted) fail('ABORTED_BEFORE_COMMIT')
++    },
++    release() { unsubscribe() }
++  }
++}
++
++function actionTransport(axios, session, signal) {
++  async function read(path, params, afterWrite = false) {
++    const ensure = afterWrite ? session.requireIdentity : session.beforeDispatch
++    ensure()
++    try {
++      const response = await axios.$get(path, {
++        params,
++        timeout: readTimeout,
++        progress: false,
++        chiefDispatch: ensure,
++        ...(afterWrite ? {} : { signal })
++      })
++      ensure()
++      return response
++    } catch (error) {
++      ensure()
++      throw error
++    }
++  }
++  async function write(method, path, payload, timeout = readTimeout, beforeDispatch = session.beforeDispatch) {
++    let sent = false
++    beforeDispatch()
++    try {
++      // A confirmed user write is sent once. Cancellation after dispatch cannot
++      // determine whether the server committed it.
++      const response = await axios[method](path, payload, {
++        timeout,
++        progress: false,
++        chiefDispatch() {
++          beforeDispatch()
++          sent = true
++        }
++      })
++      if (!session.current()) fail('OUTCOME_UNCERTAIN')
++      return response
++    } catch (error) {
++      if (!sent) beforeDispatch()
++      if (sent && (!session.current() || ![400, 401, 403, 404, 503].includes(error?.response?.status))) fail('OUTCOME_UNCERTAIN')
++      throw error
++    }
++  }
++  async function closePlayback(sessionId, progress, beforeDispatch = session.requireIdentity) {
++    session.requireIdentity()
++    let sent = false
++    try {
++      await axios.$post(`/api/session/${segment(sessionId)}/close`, progress, {
++        timeout: 2200, progress: false, chiefDispatch() {
++          beforeDispatch()
++          sent = true
++        }
++      })
++      session.requireIdentity()
++    } catch (error) {
++      if (!sent) beforeDispatch()
++      if (!session.current() || error?.response?.status !== 404) fail('OUTCOME_UNCERTAIN')
++    }
++  }
++  return { read, write, closePlayback }
++}
++
++async function getBook(transport, itemId, includeProgress = false) {
++  const book = await transport.read(itemPath(itemId), { expanded: 1, ...(includeProgress ? { include: 'progress' } : {}) })
++  if (book?.id !== itemId || !validId(book.libraryId) || book.mediaType !== 'book') fail('FORBIDDEN_OR_NOT_FOUND')
++  return book
++}
++
++async function findBooks({ query, libraryName }, transport) {
++  const { libraries } = await transport.read('/api/libraries')
++  if (!Array.isArray(libraries)) fail('OPERATION_FAILED')
++  const books = []
++  const seen = new Set()
++  let truncated = false
++  for (const library of libraries) {
++    if (library?.mediaType !== 'book' || !validId(library.id)) continue
++    if (libraryName && (typeof library.name !== 'string' || library.name.trim().toLowerCase() !== libraryName.toLowerCase())) continue
++    const name = outputText(library.name, 120)
++    const results = await transport.read(`/api/libraries/${segment(library.id)}/search`, { q: query, limit: maxResults + 1 })
++    if (!Array.isArray(results?.book)) fail('OPERATION_FAILED')
++    if (results.book.length > maxResults) truncated = true
++    for (const { libraryItem: book } of results.book.slice(0, maxResults + 1).filter(Boolean)) {
++      if (book?.mediaType !== 'book' || !validId(book.id) || book.libraryId !== library.id || seen.has(book.id)) continue
++      const title = outputText(book.media?.metadata?.title, 160)
++      if (!title || !name || books.length === maxResults) {
++        truncated = true
++        continue
++      }
++      seen.add(book.id)
++      books.push({ libraryId: library.id, libraryName: name, itemId: book.id, title, authors: reportedAuthors(book) })
++    }
++    if (books.length === maxResults && truncated) break
++  }
++  return { books, truncated }
++}
++
++async function updateMetadata({ itemId, title, authors }, transport) {
++  await getBook(transport, itemId)
++  await transport.write('$patch', `${itemPath(itemId)}/media`, { metadata: { title, authors: authors.map((name) => ({ name })) } })
++  try {
++    const confirmed = await transport.read(itemPath(itemId), { expanded: 1 }, true)
++    if (!confirmed) fail('OUTCOME_UNCERTAIN')
++    const confirmedAuthors = reportedAuthors(confirmed)
++    const byName = new Map(confirmedAuthors.map((name) => [name.toLowerCase(), name]))
++    if (confirmed?.id !== itemId || confirmed.mediaType !== 'book' || confirmed.media?.metadata?.title !== title ||
++        rawAuthors(confirmed)?.length !== authors.length || byName.size !== authors.length || authors.some((name) => !byName.has(name.toLowerCase()))) fail('OUTCOME_UNCERTAIN')
++    return { itemId, title, authors: authors.map((name) => byName.get(name.toLowerCase())) }
++  } catch {
++    fail('OUTCOME_UNCERTAIN')
++  }
++}
++
++async function createCollection({ libraryId, name, itemIds }, transport) {
++  for (const itemId of itemIds) {
++    const book = await getBook(transport, itemId)
++    if (book.libraryId !== libraryId) fail('FORBIDDEN_OR_NOT_FOUND')
++  }
++  const created = await transport.write('$post', '/api/collections', { libraryId, name, books: itemIds })
++  try {
++    if (!validId(created?.id)) fail('OUTCOME_UNCERTAIN')
++    const confirmed = await transport.read(`/api/collections/${segment(created.id)}`, undefined, true)
++    const confirmedName = outputText(confirmed?.name, 160)
++    if (confirmed?.id !== created.id || confirmed.libraryId !== libraryId || confirmed.name !== created.name || !confirmedName ||
++        confirmed.books?.length !== itemIds.length ||
++        !Array.isArray(confirmed.books) ||
++        !confirmed.books.every((book, index) => book?.id === itemIds[index] && book.mediaType === 'book' && book.libraryId === libraryId)) fail('OUTCOME_UNCERTAIN')
++    return { collectionId: confirmed.id, libraryId, name: confirmedName, itemIds }
++  } catch {
++    fail('OUTCOME_UNCERTAIN')
++  }
++}
++
++async function resumeBook({ itemId }, transport, session, signal, eventBus) {
++  const book = await getBook(transport, itemId, true)
++  if (book.userMediaProgress?.isFinished) fail('ALREADY_FINISHED')
++  if (!book.media?.numTracks) fail('OPERATION_FAILED')
++  session.beforeDispatch()
++  let playback
++  eventBus.$emit('chief-resume-book', {
++    book, session, signal, playbackTimeout,
++    start: (path, payload, timeout, beforeDispatch) => transport.write('$post', path, payload, timeout, beforeDispatch),
++    close: transport.closePlayback
++  }, (result) => { playback = result })
++  if (!playback) fail('NOT_READY')
++  const currentTime = await playback
++  if (!Number.isFinite(currentTime) || currentTime < 0) fail('OUTCOME_UNCERTAIN')
++  return { itemId, currentTime }
++}
++
++export function chiefError(code) {
++  return { error: { code, message: messages[code] } }
++}
++
++export function makeChiefHandlers(axios, store, eventBus, readiness) {
++  const operations = {
++    find_books: findBooks,
++    resume_book: resumeBook,
++    update_book_metadata: updateMetadata,
++    create_collection_with_books: createCollection
++  }
++  return Object.fromEntries(Object.entries(operations).map(([name, execute]) => [name, async (input, { signal }) => {
++    let session
++    try {
++      const args = validations[name](input)
++      if (signal.aborted) fail('ABORTED_BEFORE_COMMIT')
++      // Pin an already authenticated identity before any startup wait so logout
++      // or account replacement cannot replay an action under another account.
++      if (store.state.user.user?.id && store.getters['user/getToken']) session = actionSession(store, signal)
++      const invokingSession = session
++      await readiness?.waitForAuth(signal)
++      session ||= actionSession(store, signal)
++      if (!session.current()) {
++        if (invokingSession) fail('NOT_AUTHENTICATED')
++        await axios.$get('/status', {
++          timeout: readTimeout, signal, progress: false,
++          chiefDispatch() { if (signal.aborted) fail('ABORTED_BEFORE_COMMIT') }
++        })
++        fail('NOT_AUTHENTICATED')
++      }
++      if (name === 'resume_book') await readiness?.waitForPlayer(signal, session)
++      session.beforeDispatch()
++      if (readiness) console.info('[abs-chief] dispatch')
++      const output = await execute(args, actionTransport(axios, session, signal), session, signal, eventBus)
++      return { ok: true, output }
++    } catch (error) {
++      const code = signal.aborted && error?.code === 'ERR_CANCELED' ? 'ABORTED_BEFORE_COMMIT' : classify(error)
++      return chiefError(code)
++    } finally {
++      session?.release()
++    }
++  }]))
++}
+--- /dev/null
++++ b/utils/chiefReadiness.js
+@@ -0,0 +1,112 @@
++import { ChiefActionError } from './chiefActions'
++
++export function createChiefReadiness(store) {
++  const waiters = new Set()
++  let readRoute = () => undefined
++  let stopWatchingRoute
++  let previousRoute
++  let login
++  let player
++  let disposed = false
++
++  function changed() {
++    const currentRoute = readRoute()
++    if (previousRoute === 'login' && currentRoute !== 'login') login = undefined
++    previousRoute = currentRoute
++    for (const check of waiters) check()
++  }
++
++  function wait(test, signal, watchIdentity = false) {
++    return new Promise((resolve) => {
++      let unsubscribe
++      const check = () => {
++        if (!disposed && !signal.aborted && !test()) return
++        unsubscribe?.()
++        waiters.delete(check)
++        signal.removeEventListener('abort', check)
++        resolve()
++      }
++      waiters.add(check)
++      signal.addEventListener('abort', check, { once: true })
++      if (watchIdentity) unsubscribe = store.subscribe(check)
++      check()
++    })
++  }
++
++  function checkAvailability(signal) {
++    if (signal.aborted) throw new ChiefActionError('ABORTED_BEFORE_COMMIT')
++    if (disposed || readRoute() === 'error') throw new ChiefActionError('NOT_READY')
++  }
++
++  return {
++    observeRoute(nuxt) {
++      if (disposed || stopWatchingRoute) return
++      readRoute = () => {
++        if (nuxt.nuxt.err) return 'error'
++        if (nuxt.$route.name === 'login') return 'login'
++        return nuxt.layoutName === 'default' ? 'protected' : 'other'
++      }
++      stopWatchingRoute = nuxt.$watch(readRoute, changed, { immediate: true })
++    },
++    beginLogin() {
++      const check = {}
++      login = check
++      console.info('[abs-chief] auth-check-started')
++      return (outcome) => {
++        if (login !== check || check.outcome) return
++        check.outcome = outcome
++        const labels = {
++          anonymous: '[abs-chief] auth-anonymous',
++          authenticated: '[abs-chief] auth-authenticated',
++          failed: '[abs-chief] auth-failed',
++          left: '[abs-chief] auth-route-left'
++        }
++        console.info(labels[outcome])
++        changed()
++      }
++    },
++    mountPlayer() {
++      const mounted = {}
++      player = mounted
++      console.info('[abs-chief] player-available')
++      changed()
++      return () => {
++        if (player !== mounted) return
++        player = undefined
++        changed()
++      }
++    },
++    async waitForAuth(signal) {
++      const authSettled = () => {
++        const route = readRoute()
++        return route && (route !== 'login' || login?.outcome)
++      }
++      checkAvailability(signal)
++      while (!authSettled()) {
++        await wait(authSettled, signal)
++        checkAvailability(signal)
++      }
++      if (readRoute() === 'login' && ['failed', 'left'].includes(login?.outcome)) throw new ChiefActionError('NOT_READY')
++      console.info('[abs-chief] auth-ready')
++    },
++    async waitForPlayer(signal, session) {
++      const playerSettled = () => {
++        const route = readRoute()
++        return (route === 'protected' && player) || route === 'other' || route === 'error' || !session.current()
++      }
++      checkAvailability(signal)
++      while (!playerSettled()) {
++        await wait(playerSettled, signal, true)
++        checkAvailability(signal)
++      }
++      session.requireIdentity()
++      if (readRoute() === 'other') throw new ChiefActionError('NOT_READY')
++    },
++    dispose() {
++      disposed = true
++      stopWatchingRoute?.()
++      stopWatchingRoute = undefined
++      changed()
++    }
++  }
++}
+--- /dev/null
++++ b/static/chief-actions.js
+@@ -0,0 +1,80 @@
++(() => {
++  const key = Symbol.for('audiobookshelf.chiefActions')
++  const started = Symbol.for('audiobookshelf.chiefActions.started')
++  if (document[started]) return
++  Object.defineProperty(document, started, { value: true })
++
++  const contract = __ABS_CHIEF_STARTUP_CONTRACT__
++  const waiting = new Set()
++  const unregister = []
++  let client
++  let disposed = false
++
++  Object.defineProperty(document, key, { configurable: true, value: (connection) => {
++    if (disposed || client || typeof connection?.dispose !== 'function' ||
++        !contract.names.every((name) => typeof connection.handlers?.[name] === 'function')) return
++    delete document[key]
++    client = connection
++    console.info('[abs-chief] client-attached')
++    for (const finish of waiting) finish()
++  } })
++
++  function dispose() {
++    disposed = true
++    delete document[key]
++    client?.dispose()
++    client = undefined
++    window.removeEventListener('pagehide', onPageHide)
++    for (const finish of waiting) finish()
++    for (const remove of unregister.splice(0).reverse()) {
++      try { remove() } catch { /* The document is unloading. */ }
++    }
++  }
++
++  function onPageHide(event) {
++    if (!event.persisted) dispose()
++  }
++
++  function waitForClient(signal) {
++    return new Promise((resolve) => {
++      const finish = () => {
++        signal.removeEventListener('abort', finish)
++        waiting.delete(finish)
++        resolve()
++      }
++      waiting.add(finish)
++      signal.addEventListener('abort', finish, { once: true })
++    })
++  }
++
++  // Registration has a host deadline. Once invoked, the host's AbortSignal
++  // remains authoritative while the application attaches and becomes ready.
++  window.addEventListener('pagehide', onPageHide)
++  import('acde:actions').then(({ actions }) => {
++    if (disposed) return
++    for (const name of contract.names) {
++      unregister.push(actions.handle(name, async (input, call) => {
++        console.info('[abs-chief] invoked')
++        const signal = call?.signal
++        if (typeof signal?.aborted !== 'boolean' || typeof signal.addEventListener !== 'function' ||
++            typeof signal.removeEventListener !== 'function') return contract.errors.OPERATION_FAILED
++        if (!client && !disposed && !signal.aborted) await waitForClient(signal)
++        if (signal.aborted) return contract.errors.ABORTED_BEFORE_COMMIT
++        const handler = client?.handlers[name]
++        if (typeof handler !== 'function') return contract.errors.NOT_READY
++        try {
++          const result = await handler(input, call)
++          console.info(result.ok ? '[abs-chief] result-ok' : '[abs-chief] result-error')
++          return result
++        } catch {
++          console.info('[abs-chief] result-error')
++          return contract.errors.OPERATION_FAILED
++        }
++      }))
++    }
++    console.info('[abs-chief] host-registered')
++  }).catch(() => {
++    dispose()
++    console.warn('[abs-chief] registration-unavailable')
++  })
++})()

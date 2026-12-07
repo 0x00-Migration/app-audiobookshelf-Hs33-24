@@ -2,8 +2,9 @@ import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { cp, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm, rmdir, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
-import { basename, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { basename, dirname, join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { stageClientNotices } from './verify-package-notices.mjs'
 
 const projectRoot = fileURLToPath(new URL('../', import.meta.url))
 const buildRoot = join(projectRoot, '.dopame-build')
@@ -11,7 +12,18 @@ const output = join(buildRoot, 'client')
 const nodeVersion = '24.22.3'
 const npmVersion = '11.19.1'
 const clientLockHash = '25d10d7e00b12e914a95180e2c2f36afd1f18db4dc0f756db136a32193ef2e5a'
-const clientPatches = ['client-folders.patch', 'client-request-errors.patch', 'client-playback-progress.patch', 'client-desktop-tables.patch', 'client-desktop-layout.patch', 'client-study-loop.patch', 'client-study-cards.patch', 'client-study-schedule.patch', 'client-study-review.patch']
+export const clientPatches = [
+  'client-folders.patch',
+  'client-request-errors.patch',
+  'client-playback-progress.patch',
+  'client-desktop-tables.patch',
+  'client-desktop-layout.patch',
+  'client-study-loop.patch',
+  'client-study-cards.patch',
+  'client-study-schedule.patch',
+  'client-study-review.patch',
+  'client-chief-actions.patch'
+]
 
 async function entryAt(path) {
   try {
@@ -74,6 +86,28 @@ async function requireAsset(dist, relativePath) {
   if (!asset?.isFile() || !asset.size) throw new Error(`Client generation did not produce ${relativePath}`)
 }
 
+export function renderChiefBootstrap(template, names, chiefError) {
+  const errors = Object.fromEntries(['ABORTED_BEFORE_COMMIT', 'NOT_READY', 'OPERATION_FAILED'].map((code) => [code, chiefError(code)]))
+  const placeholder = '__ABS_CHIEF_STARTUP_CONTRACT__'
+  if (template.split(placeholder).length !== 2) throw new Error('Expected one action bootstrap contract placeholder')
+  return template.replace(placeholder, JSON.stringify({ names, errors }))
+}
+
+async function prepareChiefBootstrap(clientRoot) {
+  const config = JSON.parse(await readFile(join(projectRoot, 'acde.config.jsonc'), 'utf8'))
+  const names = config.actions.map(({ name }) => name)
+  const { chiefError, makeChiefHandlers } = await import(pathToFileURL(join(clientRoot, 'utils/chiefActions.js')).href)
+  const implemented = Object.keys(makeChiefHandlers())
+  if (names.length !== implemented.length || new Set(names).size !== names.length ||
+      !implemented.every((name) => names.includes(name))) {
+    throw new Error('Audiobookshelf action declarations do not match the registered handlers')
+  }
+  const path = join(clientRoot, 'static/chief-actions.js')
+  const source = renderChiefBootstrap(await readFile(path, 'utf8'), names, chiefError)
+  await rm(path)
+  return source
+}
+
 function getPdfWorker(compilation) {
   // worker-loader builds the locked PDF.js worker separately from the app and its routes.
   const compilers = compilation.children.filter((child) => child.name === 'worker' &&
@@ -83,6 +117,25 @@ function getPdfWorker(compilation) {
   const files = Object.keys(assets).filter((file) => file.endsWith('.js'))
   if (files.length !== 1 || !/^[a-f0-9]{20}\.worker\.js$/.test(files[0])) return undefined
   return { filename: files[0], size: assets[files[0]].size() }
+}
+
+async function inlineChiefBootstrap(dist, parse, bootstrap) {
+  if (/<\/script/i.test(bootstrap)) throw new Error('Audiobookshelf action bootstrap contains a script end tag')
+  const files = await readdir(dist, { recursive: true })
+  const charset = /<meta\b[^>]*\bcharset="utf-8"[^>]*>/i
+  for (const relativePath of files.filter((file) => file.endsWith('.html'))) {
+    const path = join(dist, relativePath)
+    const source = await readFile(path, 'utf8')
+    const inline = source.replace(charset, (tag) => `${tag}<script data-audiobookshelf-chief>${bootstrap}</script>`)
+    const inlinePage = parse(inline)
+    const first = inlinePage.querySelector('script')
+    const referrer = inlinePage.querySelector('head meta[name="referrer"]')
+    if (!first?.hasAttribute('data-audiobookshelf-chief') || first.parentNode !== inlinePage.querySelector('head') ||
+        first.rawText !== bootstrap || referrer?.getAttribute('content') !== 'no-referrer') {
+      throw new Error(`Audiobookshelf ${relativePath} lost its startup script or referrer policy`)
+    }
+    await writeFile(path, inline)
+  }
 }
 
 async function verifyDist(dist, parse, pdfWorker) {
@@ -117,7 +170,7 @@ async function verifyDist(dist, parse, pdfWorker) {
   }
 }
 
-async function generateClient(clientRoot, dist, env) {
+async function generateClient(clientRoot, dist, env, bootstrap) {
   const cwd = process.cwd()
   const requireClient = createRequire(join(clientRoot, 'package.json'))
   let nuxt
@@ -159,6 +212,7 @@ async function generateClient(clientRoot, dist, env) {
     // The Nuxt CLI starts a listener before generation. Generator renders this SPA in process.
     const { errors } = await new Generator(nuxt, new Builder(nuxt)).generate()
     if (errors.length) throw new Error(`Nuxt failed to generate ${errors.length} page(s)`)
+    await inlineChiefBootstrap(dist, parse, bootstrap)
     await verifyDist(dist, parse, pdfWorker)
   } finally {
     try {
@@ -169,18 +223,20 @@ async function generateClient(clientRoot, dist, env) {
   }
 }
 
-async function publish(dist, workDir) {
-  const lock = join(buildRoot, 'client.lock')
-  const backup = join(buildRoot, `${basename(workDir)}.previous`)
+export async function publishClient(dist, workDir, destination = output) {
+  await stageClientNotices(projectRoot, dist)
+  const outputRoot = dirname(destination)
+  const lock = join(outputRoot, 'client.lock')
+  const backup = join(outputRoot, `${basename(workDir)}.previous`)
   await mkdir(lock)
   try {
-    const current = await entryAt(output)
-    if (current && !current.isDirectory()) throw new Error(`Expected an output directory at ${output}`)
-    if (current) await rename(output, backup)
+    const current = await entryAt(destination)
+    if (current && !current.isDirectory()) throw new Error(`Expected an output directory at ${destination}`)
+    if (current) await rename(destination, backup)
     try {
-      await rename(dist, output)
+      await rename(dist, destination)
     } catch (error) {
-      if (current) await rename(backup, output)
+      if (current) await rename(backup, destination)
       throw error
     }
     if (current) await rm(backup, { recursive: true })
@@ -210,18 +266,21 @@ async function buildClient() {
       NPM_CONFIG_USERCONFIG: userNpmConfig, NPM_CONFIG_GLOBALCONFIG: globalNpmConfig
     }
     await patchClient(clientRoot, env)
+    const bootstrap = await prepareChiefBootstrap(clientRoot)
     await installClient(clientRoot, cacheDir, env)
-    await generateClient(clientRoot, dist, env)
-    await publish(dist, workDir)
+    await generateClient(clientRoot, dist, env, bootstrap)
+    await publishClient(dist, workDir)
     console.log('Generated Audiobookshelf SPA in .dopame-build/client/')
   } finally {
     await rm(workDir, { recursive: true, force: true })
   }
 }
 
-try {
-  await buildClient()
-} catch (error) {
-  console.error(`Audiobookshelf client build: ${error.message}`)
-  process.exitCode = 1
+if (import.meta.main) {
+  try {
+    await buildClient()
+  } catch (error) {
+    console.error(`Audiobookshelf client build: ${error.message}`)
+    process.exitCode = 1
+  }
 }

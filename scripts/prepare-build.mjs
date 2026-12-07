@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { spawnSync } from 'node:child_process'
@@ -57,10 +57,7 @@ try {
   const env = await toolchain(temporary)
   run('node', ['scripts/build-client.mjs'], env)
   run(process.execPath, ['scripts/build-server.mjs'], env)
-  run('node', ['scripts/prepare-media.mjs', join(project, '.dopame-build/client/media-tools')], env)
-  for (const file of ['LICENSE', 'NOTICE.txt']) {
-    copyFileSync(join(project, file), join(project, '.dopame-build/client', file))
-  }
+  run('node', ['scripts/prepare-media.mjs', join(project, '.dopame-build/media-tools')], env)
 } finally {
   rmSync(temporary, { recursive: true, force: true })
 }

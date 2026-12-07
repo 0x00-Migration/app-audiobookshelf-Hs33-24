@@ -51,11 +51,16 @@ try {
   await Promise.all([
     cp(join(upstream, 'server'), join(staging, 'server'), { recursive: true }),
     cp(join(upstream, 'package.json'), join(staging, 'package.json')),
-    cp(join(project, 'src', 'abs-entry.cjs'), join(staging, 'abs-entry.cjs'))
+    cp(join(project, 'src', 'abs-entry.cjs'), join(staging, 'abs-entry.cjs')),
+    cp(join(project, 'src', 'study-maintenance-entry.cjs'), join(staging, 'study-maintenance-entry.cjs'))
   ])
   await Promise.all([
     cp(join(project, 'src', 'progress-order.cjs'), join(staging, 'server', 'progress-order.cjs')),
     cp(join(project, 'src', 'playback-lease.cjs'), join(staging, 'server', 'playback-lease.cjs')),
+    cp(join(project, 'src', 'study-maintenance.cjs'), join(staging, 'server', 'study-maintenance.cjs')),
+    cp(join(project, 'src', 'study-archive.cjs'), join(staging, 'server', 'study-archive.cjs')),
+    cp(join(project, 'src', 'study-platform.cjs'), join(staging, 'server', 'study-platform.cjs')),
+    cp(join(project, 'src', 'study-store.cjs'), join(staging, 'server', 'study-store.cjs')),
     cp(join(project, 'src', 'study-card-routes.cjs'), join(staging, 'server', 'study-card-routes.cjs')),
     cp(join(project, 'src', 'study-schedule.cjs'), join(staging, 'server', 'study-schedule.cjs')),
     cp(join(project, 'src', 'study-schedule-routes.cjs'), join(staging, 'server', 'study-schedule-routes.cjs')),
@@ -75,6 +80,18 @@ try {
     stagedUpstream: staging,
     dialectModule: join(project, 'node_modules', 'sequelize', 'lib', 'dialects', 'sqlite', 'connection-manager.js')
   })
+  // Keep business modules out of the first, small private-socket entry point.
+  const bundle = await Bun.build({
+    entrypoints: [join(staging, 'abs-entry.cjs'), join(staging, 'study-maintenance-entry.cjs')],
+    outdir: staging,
+    naming: '[name].mjs',
+    target: 'node',
+    external: ['bun', 'bun:*']
+  })
+  if (!bundle.success) {
+    for (const message of bundle.logs) console.error(message.message)
+    throw new Error('Cannot bundle the Audiobookshelf service.')
+  }
   await chmod(staging, 0o755)
   await publishServer(staging)
 } finally {
