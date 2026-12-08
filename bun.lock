@@ -27,12 +27,12 @@
         "xml2js": "0.5.0",
       },
       "devDependencies": {
-        "@acde/api": "https://dl.0x00.community/agentcomputer/acdev/1.2.3/acde-api-1.2.3.tar.gz",
+        "@acde/api": "file:./.acde-sdk",
       },
     },
   },
   "packages": {
-    "@acde/api": ["@acde/api@https://dl.0x00.community/agentcomputer/acdev/1.2.3/acde-api-1.2.3.tar.gz", {}, "sha512-sfVCRiyn9MTWLG8Un+dz+EMwly+qp0SUuPNCaJseRqsUVWm4amzQCN5gHCSgH9qWfwD6fvpmMdU6rVDMUsw4cw=="],
+    "@acde/api": ["@acde/api@file:.acde-sdk", {}],
 
     "@socket.io/component-emitter": ["@socket.io/component-emitter@3.1.2", "", {}, "sha512-9BCxFwvbGg/RsZK9tjXd8s4UcwR0MWeFQ1XEKIQVVvAGJyINdrqKMcTRyLoK8Rse1GjzLV9cwjWV1olXRWEXVA=="],
 
