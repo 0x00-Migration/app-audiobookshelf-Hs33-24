@@ -10,7 +10,7 @@
     "test": "bun test ./tests"
   },
   "devDependencies": {
-    "@acde/api": "https://dl.0x00.community/agentcomputer/acdev/1.2.3/acde-api-1.2.3.tar.gz"
+    "@acde/api": "file:./.acde-sdk"
   },
   "packageManager": "bun@1.4.5",
   "dependencies": {

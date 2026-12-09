@@ -4,7 +4,7 @@
 
 ## 构建
 
-目标系统为 Dopame OS Linux x86_64。构建使用 Bun 1.4.5、acdev 1.2.3、Git 和 patch。构建脚本优先使用 Node 24.22.3 及配套 npm 11.19.1，也可以从 Node 官方分发下载当前构建宿主对应的工具，并核对固定 SHA-256。首次安装需要能够下载锁定的公开构建依赖。
+目标系统为 Dopame OS Linux x86_64。赛事构建使用 Bun 1.4.5、acdev 1.2.3-ces.7、随仓配套的 `.acde-sdk`、Git 和 patch。构建脚本优先使用 Node 24.22.3 及配套 npm 11.19.1，也可以从 Node 官方分发下载当前构建宿主对应的工具，并核对固定 SHA-256。首次安装需要能够下载锁定的公开构建依赖。
 
 ```sh
 bun install --frozen-lockfile
