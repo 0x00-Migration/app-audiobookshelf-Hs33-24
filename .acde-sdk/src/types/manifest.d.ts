@@ -88,6 +88,8 @@ export interface AppBackend {
   readonly entry: string
   readonly port?: number
   readonly lifetime?: BackendLifetime
+  /** Loopback ports on the user's machine the backend's box may reach (BackendConfig.localPorts). */
+  readonly localPorts?: readonly number[]
 }
 
 export interface Capabilities {

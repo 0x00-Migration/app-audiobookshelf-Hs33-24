@@ -34,6 +34,13 @@ export interface BackendConfig {
   readonly port?: number
   readonly lifetime?: import('./manifest').BackendLifetime
   readonly files?: readonly string[]
+  /**
+   * Loopback ports on the user's machine the backend may reach, such as its own database's: inside the backend
+   * 127.0.0.1:<port> reaches the machine's 127.0.0.1:<port>, and nothing else on it. At most 8, each 1024 or higher,
+   * not 3128, 3129 or 5252, not the backend's own port and not in the ephemeral range 32768-60999. acdev check names
+   * a port that breaks these rules; the runtime drops it with a warning and installs the app anyway.
+   */
+  readonly localPorts?: readonly number[]
 }
 
 export interface ServiceConfig {
