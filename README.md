@@ -4,7 +4,7 @@
 
 ## 构建
 
-目标系统为 Dopame OS Linux x86_64。赛事构建使用 Bun 1.4.5、acdev 1.2.3-ces.11、随仓配套的 `.acde-sdk`、Git 和 patch。构建脚本优先使用 Node 24.22.3 及配套 npm 11.19.1，也可以从 Node 官方分发下载当前构建宿主对应的工具，并核对固定 SHA-256。首次安装需要能够下载锁定的公开构建依赖。
+赛事评分环境为 **Dopame OS 20261209-1（Linux x86_64）**。构建使用 **acdev 1.2.3-ces.11**、Bun 1.4.5、随仓配套的 `.acde-sdk`、Git 和 patch。构建脚本优先使用 Node 24.22.3 及配套 npm 11.19.1，也可以从 Node 官方分发下载当前构建宿主对应的工具，并核对固定 SHA-256。首次安装需要能够下载锁定的公开构建依赖。
 
 ```sh
 bun install --frozen-lockfile
@@ -14,7 +14,7 @@ acdev build
 
 制品位于 `.acde/`。分发时保留目录结构和媒体工具的可执行位。前端使用上游锁文件，在临时副本内安装依赖并生成静态站。页面和路由编入同一份启动脚本，Dopame 窗口打开书库时即可取得所需代码。后端在构建副本中应用 `patches/` 下的适配，由 acdev 打包。Node、npm 和编译器只在构建时使用。
 
-从 GitHub Actions 下载安装包时，选择对应提交的 `install-tar-<sha>` 产物，再解开其中的 `audiobookshelf-linux-x86_64.tar.gz`。内层 tar 保留 FFmpeg 和 FFprobe 的执行位。
+从赛事仓库 [GitHub Actions](https://github.com/0x00-Migration/app-audiobookshelf-Hs33-24/actions/workflows/check.yml) 选择待评测提交对应的 `install-tar-<sha>` 产物。外层 ZIP 中的 `audiobookshelf-linux-x86_64.tar.gz` 是安装归档，保留 FFmpeg 和 FFprobe 的执行位。将归档内容解包到来宾当前用户的 `~/.local/share/acde/packages/audiobookshelf/`，确保 `package.json` 位于该目录根下，再从桌面的应用启动器打开 Audiobookshelf。复验使用独立来宾及空安装目录。如已有安装，关闭应用，先备份旧包和完整应用数据（含书库、元数据、数据库和精听数据），再用完整新包替换旧包。如果应用启动器尚未刷新，重新登录来宾桌面。
 
 ## 改了什么
 
@@ -70,19 +70,27 @@ python3 tests/m0-package-smoke.py .acde --bun "$(command -v bun)"
 
 首次加入复习会将已配对的精听库从 v1 或 v2 事务升级至 v3，并保留自测卡和日程。本版可读取、备份和恢复 v1/v2/v3。旧版收到 v3 库时停用精听功能并保留文件和主书库。若需在旧版使用精听，请将升级前匹配版本的离线配对备份恢复到隔离数据根。
 
-### 总管动作候选
+### 总管动作与复验
 
-用普通账号打开 Audiobookshelf，登录并导入有权使用的 MP3。以下用例需要原版 Dopame OS 的总管和系统审批。该候选的正式总管调用与桌面语义五项仍待实机验收。
+先以普通系统用户打开 Audiobookshelf，在应用内登录，并导入一段有权限使用、时长足够的 MP3。续播用例需要先播放、暂停并保存一个未听完的位置。在系统总管中选择可用模型，再按以下顺序复验。
 
-| 动作 | 试用指令 | 预期结果 |
+| 动作 | 自然语言用例 | 风险与复验点 |
 | --- | --- | --- |
-| `find_books` | 找到书架里标题含「验收样本」的有声书。 | 只返回当前账号可见的有声书。重名时先列候选。 |
-| `resume_book` | 从上次位置继续播放刚选的书。 | 播放器从保存的进度继续，返回确认后的播放秒数。 |
-| `update_book_metadata` | 把这本书的标题改为「验收样本修订版」，作者改为「测试作者」。 | 根据系统提示决定是否批准。成功后在书目详情读回标题和作者。 |
-| `create_collection_with_books` | 新建「验收合集」并加上刚选的书。 | 合集与所选成员一同保存，重开后可读回。 |
+| `find_books` | 找出书架里标题含「验收样本」的有声书。 | 只读查询。仅返回当前用户可见书目，含书目和书库 ID。重名时先选定书目。 |
+| `resume_book` | 从上次保存的位置继续播放刚选的书。 | 启动播放。播放器向前推进并返回确认的播放秒数。 |
+| `update_book_metadata` | 将这本书改名为「验收样本修订版」，作者改为「测试作者」。 | 修改现有书目。出现系统审批时可选择仅允许一次。允许后，从同一本书的详情读回标题和作者。 |
+| `create_collection_with_books` | 新建「验收合集」，只加入刚选的书。 | 写入新的合集。新合集包含指定书目。关闭并重开应用，从合集页核对名称、成员和作者。 |
 
-验拒绝路径时，在系统确认界面拒绝书目修改，然后回到详情核对原标题、作者。测试跨库合集时，使用两个书库的书目并检查新合集没有创建。
+要核对动作通路，可让总管先在工具目录发现 Audiobookshelf 的已注册能力，再调用相应动作。核对拒绝路径时，对同一本书发起一次使用不同标题和作者的修改，在系统卡上选择拒绝，然后读回之前的值。续播和建合集在本轮评分环境中未出现审批卡，其他部署以系统实际策略为准。
+
+### 提交时的验收范围
+
+以下结果来自 Bun 1.4.5 的 Linux 回归和使用官方评分镜像的隔离来宾。桌面验证绑定 [候选 `5ac22b9` 的 CI 安装包](https://github.com/0x00-Migration/app-audiobookshelf-Hs33-24/actions/runs/48562431574)，该候选的安装 tar SHA-256 为 `005f2b6cfbf0c4646ca978ff2373d21b2a811338c6715c950cfae0cd5905b478`。此次提交补充了说明，当前提交的构建结果见其 Actions 运行。
+
+- **核心与精听**：已在桌面核对建库、原生文件导入扫描、播放与续播、书目及合集读回。A–B 循环、自测卡、听书日程和到期复习均已复验。候选的 Linux 自动化测试 194 项通过。音频输出由虚拟声卡 PCM 取证，物理设备和人耳听感尚未验证。
+- **系统动作**：四项定向调用已验证。书目修改经历系统一次性批准和独立拒绝，拒绝后读回原值。合集关窗重开后仍只有指定成员。给出通用能力发现提示的自然语言续播已验证，总管自行发现动作和书目 ID。自然语言改书目及建合集的自动选择和执行尚未完整通过。
+- **桌面语义操作**：总管可启动应用并通过界面操作播放器。建库、原生选文件等步骤仍含人工介入，完整五项语义操作待验。计分由主办方复验决定。
 
 ## 来源与许可
 
-上游由 advplyr 和 Audiobookshelf 贡献者维护。仓库固定 v2.38.0，提交为 `1430c9fc642d586ff91c8d4cbed20aab2c47e473`。`upstream/` 保存原始快照，`upstream.lock.json` 记录每个文件的 SHA-256 和 Git 模式。根许可证和图标均来自该提交。本项目使用 Codex 辅助开发与测试。[上游 Audiobookshelf](https://github.com/advplyr/audiobookshelf/tree/1430c9fc642d586ff91c8d4cbed20aab2c47e473) · [GNU GPL v3](LICENSE)
+上游由 advplyr 和 Audiobookshelf 贡献者维护。仓库固定 v2.38.0，提交为 `1430c9fc642d586ff91c8d4cbed20aab2c47e473`。`upstream/` 保存原始快照，`upstream.lock.json` 记录每个文件的 SHA-256 和 Git 模式。根许可证和图标均来自该提交。本项目使用 Codex 辅助开发与测试，总管验收使用本地 Qwen3-4B 和 Qwen3.5-4B。模型权重和测试媒体均不随应用分发。[上游 Audiobookshelf](https://github.com/advplyr/audiobookshelf/tree/1430c9fc642d586ff91c8d4cbed20aab2c47e473) · [GNU GPL v3](LICENSE)
