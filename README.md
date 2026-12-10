@@ -74,6 +74,15 @@ python3 tests/m0-package-smoke.py .acde --bun "$(command -v bun)"
 
 此提交未启用系统总管动作，也未申报总管语义操作或正式调用加分。听书、书库和精听功能通过应用界面操作。
 
+以下四项属于后续验证计划，本次安装包未声明这些动作，真实总管调用及系统审批尚未验收。
+
+| 计划动作 | 自然语言用例 | 风险 |
+| --- | --- | --- |
+| `find_books` | 找出我有权访问且标题含「验收样本」的书。 | 只读检索 |
+| `resume_book` | 从保存的位置继续播放这本书。 | 启动播放 |
+| `update_book_metadata` | 修改这本书的标题和作者。 | 修改既有书目，需系统确认 |
+| `create_collection_with_books` | 建立验收合集并加入这本书。 | 写入合集，需系统确认 |
+
 ## 来源与许可
 
 上游由 advplyr 和 Audiobookshelf 贡献者维护。仓库固定 v2.38.0，提交为 `1430c9fc642d586ff91c8d4cbed20aab2c47e473`。`upstream/` 保存原始快照，`upstream.lock.json` 记录每个文件的 SHA-256 和 Git 模式。根许可证和图标均来自该提交。本项目使用 Codex 辅助开发与测试。[上游 Audiobookshelf](https://github.com/advplyr/audiobookshelf/tree/1430c9fc642d586ff91c8d4cbed20aab2c47e473) · [GNU GPL v3](LICENSE)
