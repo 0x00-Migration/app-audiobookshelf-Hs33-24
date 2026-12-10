@@ -26,6 +26,8 @@ acdev build
 - `patches/database-*.patch`：把数据库运行迁到 Bun 内置 SQLite，保留上游模型与迁移顺序；调整备份和恢复以保护旧库。
 - 不直接修改 `upstream/`。构建在副本应用补丁。
 
+- 在 CES 桌面声明 `audio` 能力，让应用沙箱能通过 PipeWire 输出播放音频。播放器沿用原生媒体元素，无需麦克风权限。
+
 ## 存储与通信
 
 应用根据 `ACDE_APP_DATA` 建立 `config/`、`metadata/`、`library/`、`tmp/` 和 `backups/`。页面使用同源接口，通过宿主提供的本地通道访问后端。服务先提供页面。数据库仍在初始化时，状态接口返回 HTTP 503 和重试间隔，就绪后返回 HTTP 200。Sequelize 模型通过 Bun 的 SQLite 接口读写真实数据库。升级时从锁定的上游源文件生成迁移清单。随包提供的 Linux x86_64 FFmpeg 和 FFprobe 用于本地 MP3、封面与章节处理。[媒体来源及构建配置](vendor/ffmpeg/README.md)

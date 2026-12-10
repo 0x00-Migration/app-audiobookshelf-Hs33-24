@@ -17,7 +17,7 @@
   },
   "entry": "/",
   "multiple": false,
-  "capabilities": {},
+  "capabilities": {"audio": true},
   "actions": [
     {
       "name": "find_books",
