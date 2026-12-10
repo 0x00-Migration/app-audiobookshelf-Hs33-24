@@ -293,7 +293,8 @@ test('each Axios startup chain shares one deadline with a refresh and a manual r
 })
 
 function startupFixture() {
-  const names = JSON.parse(readFileSync(join(root, 'acde.config.jsonc'), 'utf8')).actions.map(({ name }) => name)
+  // Exercise the complete startup contract even when the release declares no chief actions.
+  const names = ['find_books', 'resume_book', 'update_book_metadata', 'create_collection_with_books']
   const window = new EventTarget()
   const document = {}
   const callbacks = new Map()

@@ -130,15 +130,26 @@ async function inlineChiefBootstrap(dist, parse, bootstrap) {
   for (const relativePath of files.filter((file) => file.endsWith('.html'))) {
     const path = join(dist, relativePath)
     const source = await readFile(path, 'utf8')
-    const inline = source.replace(charset, (tag) => `${tag}<script data-audiobookshelf-chief>${bootstrap}</script>`)
-    const inlinePage = parse(inline)
-    const first = inlinePage.querySelector('script')
-    const referrer = inlinePage.querySelector('head meta[name="referrer"]')
-    if (!first?.hasAttribute('data-audiobookshelf-chief') || first.parentNode !== inlinePage.querySelector('head') ||
-        first.rawText !== bootstrap || referrer?.getAttribute('content') !== 'no-referrer') {
-      throw new Error(`Audiobookshelf ${relativePath} lost its startup script or referrer policy`)
+    const inline = bootstrap === null
+      ? source
+      : source.replace(charset, (tag) => `${tag}<script data-audiobookshelf-chief>${bootstrap}</script>`)
+    const page = parse(inline)
+    const referrer = page.querySelector('head meta[name="referrer"]')
+    if (referrer?.getAttribute('content') !== 'no-referrer') {
+      throw new Error(`Audiobookshelf ${relativePath} lost its referrer policy`)
     }
-    await writeFile(path, inline)
+    if (bootstrap === null) {
+      if (page.querySelector('script[data-audiobookshelf-chief]')) {
+        throw new Error(`Audiobookshelf ${relativePath} exposed disabled actions`)
+      }
+    } else {
+      const first = page.querySelector('script')
+      if (!first?.hasAttribute('data-audiobookshelf-chief') || first.parentNode !== page.querySelector('head') ||
+          first.rawText !== bootstrap) {
+        throw new Error(`Audiobookshelf ${relativePath} lost its startup script`)
+      }
+      await writeFile(path, inline)
+    }
   }
 }
 
@@ -219,7 +230,7 @@ async function generateClient(clientRoot, dist, env, bootstrap) {
     // The Nuxt CLI starts a listener before generation. Generator renders this SPA in process.
     const { errors } = await new Generator(nuxt, new Builder(nuxt)).generate()
     if (errors.length) throw new Error(`Nuxt failed to generate ${errors.length} page(s)`)
-    if (bootstrap !== null) await inlineChiefBootstrap(dist, parse, bootstrap)
+    await inlineChiefBootstrap(dist, parse, bootstrap)
     await verifyDist(dist, parse, pdfWorker)
   } finally {
     try {
