@@ -95,14 +95,18 @@ export function renderChiefBootstrap(template, names, chiefError) {
 
 async function prepareChiefBootstrap(clientRoot) {
   const config = JSON.parse(await readFile(join(projectRoot, 'acde.config.jsonc'), 'utf8'))
-  const names = config.actions.map(({ name }) => name)
+  const names = (config.actions ?? []).map(({ name }) => name)
+  const path = join(clientRoot, 'static/chief-actions.js')
+  if (names.length === 0) {
+    await rm(path)
+    return null
+  }
   const { chiefError, makeChiefHandlers } = await import(pathToFileURL(join(clientRoot, 'utils/chiefActions.js')).href)
   const implemented = Object.keys(makeChiefHandlers())
   if (names.length !== implemented.length || new Set(names).size !== names.length ||
       !implemented.every((name) => names.includes(name))) {
     throw new Error('Audiobookshelf action declarations do not match the registered handlers')
   }
-  const path = join(clientRoot, 'static/chief-actions.js')
   const source = renderChiefBootstrap(await readFile(path, 'utf8'), names, chiefError)
   await rm(path)
   return source
@@ -186,6 +190,9 @@ async function generateClient(clientRoot, dist, env, bootstrap) {
     const { parse } = requireClient('node-html-parser')
     nuxt = new Nuxt({
       ...config,
+      plugins: bootstrap === null
+        ? config.plugins.filter((plugin) => plugin !== '@/plugins/chief-actions.client.js')
+        : config.plugins,
       rootDir: clientRoot,
       buildDir: join(clientRoot, '.nuxt'),
       build: {
@@ -212,7 +219,7 @@ async function generateClient(clientRoot, dist, env, bootstrap) {
     // The Nuxt CLI starts a listener before generation. Generator renders this SPA in process.
     const { errors } = await new Generator(nuxt, new Builder(nuxt)).generate()
     if (errors.length) throw new Error(`Nuxt failed to generate ${errors.length} page(s)`)
-    await inlineChiefBootstrap(dist, parse, bootstrap)
+    if (bootstrap !== null) await inlineChiefBootstrap(dist, parse, bootstrap)
     await verifyDist(dist, parse, pdfWorker)
   } finally {
     try {
